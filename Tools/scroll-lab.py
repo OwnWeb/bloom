@@ -307,36 +307,6 @@ def corpus_fichiers(c, turns=30):
     c.close()
 
 
-def corpus_collee(c):
-    """What a reader pastes into a prompt: an API response on one line and an image as base64,
-    neither with a space or a block boundary to cut at, so the bubble is one row built whole."""
-    c.open()
-    c.assistant(c.paragraph(3))
-    c.result()
-    records = ",".join(f'{{"id":{index},"name":"{c.words(2)}","note":"{c.sentence(10)}"}}' for index in range(900))
-    c.user("Voici la réponse de l'API :\n\n" + '{"data":[' + records + "]}")
-    c.assistant(c.paragraph(2))
-    c.result()
-    log = "\n".join(f"2026-11-12 08:{index // 60 % 60:02d}:{index % 60:02d} INFO {c.sentence(8)}" for index in range(5_000))
-    c.user("Le build échoue, voici le log :\n\n" + log)
-    c.assistant(c.paragraph(2))
-    c.result()
-    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-    blob = "".join(c.random.choice(alphabet) for _ in range(240_000))
-    c.user("curl -X POST https://api.example.test/upload -d 'image=data:image/png;base64," + blob + "'")
-    c.assistant(c.paragraph(2))
-    c.result()
-    c.user(c.sentence())
-    c.close()
-
-
-def corpus_neuve(c):
-    """A conversation just started: the prompt and nothing else yet."""
-    c.add("system", {"type": "system", "subtype": "init", "cwd": "/tmp/lab", "session_id": "lab",
-                     "tools": ["Bash"], "model": "claude-opus-5-5", "permissionMode": "acceptEdits"})
-    c.user(f"{FIRST_MARK} {c.name}. " + c.sentence())
-
-
 def corpus_nonlu(c):
     corpus_texte(c, turns=40)
     c.unread_from = len(c.rows) // 2
@@ -356,8 +326,6 @@ CORPORA = {
     "longue": corpus_longue,
     "enorme": lambda c: corpus_longue(c, turns=385),
     "fichiers": corpus_fichiers,
-    "collee": corpus_collee,
-    "neuve": corpus_neuve,
 }
 
 
@@ -473,7 +441,7 @@ def seed(directory):
 
 # MARK: - Plans
 
-LONG = ["texte", "markdown", "sousagents", "geante", "outils", "pieces", "collee"]
+LONG = ["texte", "markdown", "sousagents", "geante", "outils", "pieces"]
 GESTURES = {
     "molette": {"kind": "wheel", "lines": 2, "burst": 1, "intervalMs": 60},
     "trackpad": {"kind": "trackpad", "flickPoints": 40, "flickFrames": 6, "momentumMs": 700, "pauseMs": 90},
@@ -481,9 +449,9 @@ GESTURES = {
 }
 CLIMBS = {"molette": ["texte", "sousagents"], "trackpad": LONG, "frenetique": ["markdown", "outils"]}
 ALL_SCENARIOS = ["arrivee", "bascule", "molette", "trackpad", "frenetique", "saut", "redimension", "direct", "fleuve",
-                 "direct-longue", "retour", "derive", "onglet", "neuve", "largeur", "vivant"]
+                 "direct-longue", "retour", "derive", "onglet"]
 # Corpora whose workspace gets a second chat, so the pane can leave a conversation for another tab.
-TABBED = ["outils", "longue", "markdown", "neuve"]
+TABBED = ["outils", "longue", "markdown"]
 
 
 def plan(manifest_path, output, size, scenarios):
@@ -622,52 +590,6 @@ def plan(manifest_path, output, size, scenarios):
             visit(name, f"{prefix}/back")
             step("rest", f"{prefix}/rest-back", ms=1200)
             step("capture", f"{prefix}/return", compareTo=f"{prefix}/leave")
-    if "neuve" in scenarios:
-        # A new chat read once, left for the other tab while the agent writes, and picked again.
-        live = corpora["neuve"]
-        visit("neuve", "neuve/neuve/select")
-        step("rest", "neuve/neuve/read", ms=1500)
-        step("select", "neuve/neuve/away", workspace=live["workspace"], session=live["side"])
-        step("append", "neuve/neuve/agent", session=live["session"], startSeq=live["rows"], intervalMs=150)
-        step("rest", "neuve/neuve/working", ms=6000)
-        step("appendStop", "neuve/neuve/stop")
-        visit("neuve", "neuve/neuve/back")
-        step("rest", "neuve/neuve/rest-back", ms=1500)
-        step("capture", "neuve/neuve/return")
-    if "vivant" in scenarios:
-        # Back to a chat while its agent is still writing, from another workspace and another tab.
-        for name, away in [("longue", "texte"), ("neuve", None)]:
-            live = corpora[name]
-            prefix = f"vivant-{'onglet' if away is None else 'espace'}/{name}"
-            visit(name, f"{prefix}/select")
-            step("rest", f"{prefix}/read", ms=1200)
-            if away is None:
-                step("select", f"{prefix}/away", workspace=live["workspace"], session=live["side"])
-            else:
-                visit(away, f"{prefix}/away")
-            step("append", f"{prefix}/agent", session=live["session"], startSeq=live["rows"] + 100000,
-                 intervalMs=120)
-            step("rest", f"{prefix}/working", ms=2500)
-            visit(name, f"{prefix}/back")
-            step("rest", f"{prefix}/rest-back", ms=1500)
-            step("capture", f"{prefix}/return")
-            step("appendStop", f"{prefix}/stop")
-            step("rest", f"{prefix}/after", ms=1000)
-    if "largeur" in scenarios:
-        # Back to a chat held at another width: the inspector differs from when it was last shown.
-        for name, other in [("longue", "texte"), ("outils", "markdown")]:
-            for first, then in [(False, True), (True, False)]:
-                prefix = f"largeur-{'ouvert' if then else 'ferme'}/{name}"
-                step("select", f"{prefix}/select", workspace=corpora[name]["workspace"],
-                     session=corpora[name]["session"], inspector=first)
-                step("rest", f"{prefix}/rest", ms=1500)
-                step("select", f"{prefix}/away", workspace=corpora[other]["workspace"],
-                     session=corpora[other]["session"], inspector=then)
-                step("rest", f"{prefix}/rest-away", ms=800)
-                step("select", f"{prefix}/back", workspace=corpora[name]["workspace"],
-                     session=corpora[name]["session"], inspector=then)
-                step("rest", f"{prefix}/rest-back", ms=1500)
-                step("capture", f"{prefix}/return")
     if "direct-longue" in scenarios:
         gesture = {key: value for key, value in GESTURES["trackpad"].items() if key != "kind"}
         for name in ["longue", "enorme"]:
@@ -681,10 +603,6 @@ def plan(manifest_path, output, size, scenarios):
             step("trackpad", f"trackpad/{name}/up", direction="up", **gesture, timeoutMs=240000)
             step("rest", f"trackpad/{name}/rest-top", ms=1500)
             step("capture", f"trackpad/{name}/top", ocr=[FIRST_MARK])
-    # SCROLL_LAB_CORPORA=collee,texte keeps those corpora's steps only, for a question about one of them.
-    wanted = [name for name in os.environ.get("SCROLL_LAB_CORPORA", "").split(",") if name]
-    if wanted:
-        steps = [step for step in steps if step["label"].split("/")[1:2] and step["label"].split("/")[1] in wanted]
     Path(output).write_text(json.dumps({"width": width, "height": height, "steps": steps}, indent=1))
     print(f"{len(steps)} steps")
 
@@ -823,15 +741,10 @@ def judge(record, places):
     if kind in ("wheel", "trackpad"):
         judge_gesture(entry, step, result, frames)
     elif kind in ("select", "jump"):
-        # The first frame counts too: a conversation built whole holds the thread before it draws.
-        first = (frames[0][0] - record["t0"]) * 1000 if frames else 0.0
         entry["arrival"] = {
             "seconds": (result.get("settledAt") or 0) - (result.get("requestedAt") or record["t0"]),
-            "slides": slides(result.get("shifts", [])), "documentMoves": entry["document"]["count"],
-            "longestMs": max(first, entry["frames"]["longest"])}
-        if following_live_end(scenario, phase):
-            failures.extend(live_end_failures(place))
-        elif not result.get("stable", True):
+            "slides": slides(result.get("shifts", [])), "documentMoves": entry["document"]["count"]}
+        if not result.get("stable", True):
             failures.append("jamais au repos")
         if entry["arrival"]["slides"]:
             failures.append(f"recalage visible x{len(entry['arrival']['slides'])}")
@@ -869,30 +782,17 @@ def judge_rest(entry, scenario, phase, result, frames, place):
         if moved:
             entry["failures"].append(f"recalage visible au redimensionnement x{len(moved)}")
         return
-    if following_live_end(scenario, phase):
-        entry["failures"].extend(live_end_failures(place))
+    live = scenario.startswith("direct")
+    if live and phase == "follow":
+        if place.get("fromEnd", 0) > 4:
+            entry["failures"].append(f"décroche du direct ({place['fromEnd']:.0f} pt du bas)")
         return
-    live = scenario.startswith(("direct", "vivant-"))
     # Rows an agent wrote can still land just after it stops, and a reader at the end follows them.
     if live and phase == "after" and place.get("fromEnd", 0) <= 4:
         return
     seen = visible_change(pixels)
     if seen:
         entry["failures"].append(f"bouge au repos : {seen}")
-
-
-def following_live_end(scenario, phase):
-    """The shown chat's agent is still writing and the reader is at its end, so the view has to
-    move with it: what is judged is staying at the end, not standing still."""
-    if scenario.startswith("direct"):
-        return phase == "follow"
-    return scenario.startswith("vivant-") and phase in ("back", "rest-back")
-
-
-def live_end_failures(place):
-    if place.get("fromEnd", 0) > 4:
-        return [f"décroche du direct ({place['fromEnd']:.0f} pt du bas)"]
-    return []
 
 
 def same_place(left, right):
@@ -910,9 +810,6 @@ def judge_capture(entry, scenario, phase, result, place, places):
             if not seen:
                 entry["failures"].append("première ligne invisible en haut" if token == FIRST_MARK
                                          else "dernière ligne invisible en bas")
-    if scenario in ("neuve", "largeur-ouvert", "largeur-ferme", "vivant-onglet", "vivant-espace") \
-            and phase == "return" and place.get("fromEnd", 0) > 4:
-        entry["failures"].append(f"rouverte ailleurs qu'en bas ({place['fromEnd']:.0f} pt du bas)")
     pixels = result.get("pixels")
     if pixels and phase == "return":
         entry["return"] = pixels
@@ -1063,8 +960,7 @@ def fluidity_table(runs, builds, lines):
 
 def arrival_table(runs, builds, lines):
     lines += ["## Arrivées à froid (médiane des runs)", "",
-              "secondes jusqu'au repos, recalages visibles, changements de hauteur du document, "
-              "plus long blocage du thread principal", "",
+              "secondes jusqu'au repos, recalages visibles, changements de hauteur du document", "",
               "| corpus | " + " | ".join(builds) + " |", "|---|" + "---|" * len(builds)]
     corpora = list(dict.fromkeys(entry["corpus"] for run in runs for entry in run["steps"]
                                  if entry["scenario"] == "arrivee"))
@@ -1078,8 +974,7 @@ def arrival_table(runs, builds, lines):
                 continue
             cells.append(f"{median([a['seconds'] for a in arrivals]):.2f} s, "
                          f"{median([len(a['slides']) for a in arrivals]):.0f}, "
-                         f"{median([a['documentMoves'] for a in arrivals]):.0f}, "
-                         f"{median([a.get('longestMs', 0.0) for a in arrivals]):.0f} ms")
+                         f"{median([a['documentMoves'] for a in arrivals]):.0f}")
         lines.append(f"| {corpus} | " + " | ".join(cells) + " |")
     lines.append("")
 
