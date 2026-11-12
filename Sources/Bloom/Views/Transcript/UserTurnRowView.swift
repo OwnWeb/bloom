@@ -43,8 +43,6 @@ struct UserTurnRowView: View {
     /// When the turn was stored, shown beside the bubble on hover. Nil where there is no stored
     /// turn to date, such as a subagent's prompt.
     var sentAt: Date?
-    /// This message's place in the chat, for the Rewind menu. Nil draws no menu.
-    var rewindSeq: Int?
     private var background: Color { Palette.accentFill }
 
     @Environment(AppModel.self) private var app
@@ -93,19 +91,13 @@ struct UserTurnRowView: View {
     /// pointer crossing from one chip to the next raises the second before the first is told it
     /// was left.
     @State private var published: TranscriptHoverCard?
-    /// False where the caller folds the text itself, as the subagent pane does with its brief.
-    var foldsLongText = true
-    /// The `SentTurnPreview` stage drawn, past the last one for the whole message. Kept by the
-    /// caller, which outlives this view. Without `onReveal`, as for a message still being sent, the
-    /// head shows with no controls until the stored row takes over.
-    var stage = 0
-    var onReveal: ((Int) -> Void)?
-    @State private var copyFlash = CopyFlash()
+    @State private var showsWhole = false
+    @Environment(\.transcriptEntryID) private var entryID
+    @Environment(\.transcriptTable) private var table
 
-    /// The head drawn in place of a pasted page, or nil when the whole message is drawn. Read once
-    /// per pass and handed down, since each cut looks for Bloom's blocks across the whole paste;
-    /// only the fold controls cut once more, to name their button.
-    private var head: String? { foldsLongText ? SentTurnPreview.cut(text, stage: stage) : nil }
+    /// The head drawn in place of a pasted page, or nil when the whole message is drawn.
+    /// See `SentTurnPreview`.
+    private var head: String? { showsWhole ? nil : SentTurnPreview.cut(text) }
 
     /// How much of the pane a user turn always leaves empty on its left, so it reads as one side of
     /// a conversation even when it is short.
@@ -139,13 +131,6 @@ struct UserTurnRowView: View {
             if side == .trailing { Spacer(minLength: Self.inset) }
 
             HStack(alignment: .top, spacing: 0) {
-                if let rewindSeq, let rewind = linkActions.rewind {
-                    RewindMenu(seq: rewindSeq, rewind: rewind, isVisible: isBubbleHovered)
-                        .padding(.trailing, TranscriptLayout.tight)
-                        .padding(.top, Self.padding.top)
-                }
-                let copyText = copyText
-                let head = head
                 if !copyText.isEmpty {
                     CopyButton(
                         text: copyText,
@@ -160,7 +145,7 @@ struct UserTurnRowView: View {
 
                 VStack(alignment: side == .leading ? .leading : .trailing, spacing: TranscriptLayout.tight) {
                     CappedWidth(width: maxWidth) {
-                        bubble(head: head).padding(Self.padding)
+                        bubble.padding(Self.padding)
                     }
                     .padding(.bottom, OutgoingBubbleShape.tailDrop)
                     .background(
@@ -190,10 +175,7 @@ struct UserTurnRowView: View {
                     // the text view below is handed `Palette.bubbleTextSelection` as well.
                     .environment(\.colorScheme, .dark)
 
-                    // A stage past the first is only ever reached from a message too long for it.
-                    if foldsLongText, let onReveal, head != nil || stage > 0 {
-                        foldControls(head: head, reveal: onReveal)
-                    }
+                    if showsWhole || head != nil { wholeToggle }
                 }
             }
             // Placed with an offset by its own measured width: an `alignmentGuide` here was ignored
@@ -216,7 +198,6 @@ struct UserTurnRowView: View {
         }
         .padding(.horizontal, TranscriptLayout.inset)
         .padding(.vertical, TranscriptLayout.inset)
-        .onDisappear { copyFlash.cancel() }
         .onChange(of: hovered) { _, chip in
             hoverTask?.cancel()
             guard let chip else {
@@ -240,29 +221,21 @@ struct UserTurnRowView: View {
 
     private var copyText: String { SentTurn.withoutInstructions(text) }
 
-    private func foldControls(head: String?, reveal: @escaping (Int) -> Void) -> some View {
-        HStack(spacing: Metrics.gutter) {
-            if head != nil {
-                let whole = SentTurnPreview.cut(text, stage: stage + 1) == nil
-                Button(whole ? "Show all" : "Show more") { reveal(stage + 1) }
-                    .accessibilityLabel(whole ? "Show all of the message" : "Show more of the message")
-            }
-            if stage > 0 {
-                Button("Show less") { reveal(0) }
-                    .accessibilityLabel("Show less of the message")
-            }
-            Button(copyFlash.isShowing ? "Copied" : "Copy") { copyFlash.copy(copyText) }
-                .accessibilityLabel("Copy the whole message")
+    private var wholeToggle: some View {
+        Button(showsWhole ? "Show less" : "Show all") {
+            if let entryID { table?.willResize(entryID) }
+            showsWhole.toggle()
         }
-        .linkButton()
-        .font(Typo.caption)
+        .buttonStyle(.plain)
+        .foregroundStyle(Palette.textTertiary)
+        .pointerStyle(.link)
     }
 
     /// The words and then the files, which is the order they were written in and the order the
     /// composer showed them in, except that up there the chips sat above the text because that is
     /// where the row of them lives. Here the sentence comes first: it is what the turn is about.
     @ViewBuilder
-    private func bubble(head: String?) -> some View {
+    private var bubble: some View {
         VStack(alignment: .leading, spacing: TranscriptLayout.block) {
             // A prompt of nothing but attachments is a turn in its own right, and an empty `Text`
             // above the chips would put a blank line inside the bubble.
