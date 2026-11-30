@@ -1309,7 +1309,10 @@ struct TranscriptTable: NSViewRepresentable {
         /// a replay. Three writers and a dozen deferred re-reads each rewrote a place read at the
         /// wrong moment, and the last to run won. Anything that is not the end keeps the ROW, which
         /// a point offset cannot do and which is the whole reason for the table.
-        private func reconcile() {
+        ///
+        /// `measuringEnd` is false where the height that moved was measured by the mutation that
+        /// moved it, which is every layout: there the end is put without measuring its screen again.
+        private func reconcile(measuringEnd: Bool = true) {
             let started = PaneLayoutTiming.isEnabled ? CACurrentMediaTime() : 0
             defer {
                 if PaneLayoutTiming.isEnabled {
@@ -1322,7 +1325,7 @@ struct TranscriptTable: NSViewRepresentable {
                 underHand: isLiveScrolling, followerHoldsEnd: followerHoldsEnd?() ?? false
             )
             guard writable, let scrollView else { return }
-            if holdsEnd { return putEnd() }
+            if holdsEnd, measuringEnd { return putEnd() }
             guard let origin = place.origin(in: placeGeometry) else { return }
             put(CGFloat(origin), in: scrollView)
         }
@@ -1331,7 +1334,7 @@ struct TranscriptTable: NSViewRepresentable {
         /// reconcile when they finish: resolving a row there reads AppKit's half-updated row cache.
         private func tableLaidOut() {
             guard reconcileIsOwed, !isNotingHeights, !isPutting else { return }
-            reconcile()
+            reconcile(measuringEnd: false)
             reportGeometry()
         }
 
