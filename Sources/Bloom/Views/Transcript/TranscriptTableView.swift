@@ -34,6 +34,11 @@ final class TranscriptTableView: NSTableView {
     /// The table has been laid out at a new width, and the rows on screen are owed heights for it.
     /// See `TranscriptTable.Coordinator.widthChanged`.
     var didChangeWidth: (@MainActor () -> Void)?
+    /// The document changed height: the one path every clamp AppKit made of the clip view came
+    /// through, all twenty-two logged. See `TranscriptTable.Coordinator.reconcileIsOwed`.
+    var didResizeDocument: (@MainActor () -> Void)?
+    /// A layout pass of the table is over, so the height it laid out is the one to resolve against.
+    var didLayout: (@MainActor () -> Void)?
 
     override func selectAll(_ sender: Any?) {
         guard let conversation else { super.selectAll(sender); return }
@@ -71,14 +76,16 @@ final class TranscriptTableView: NSTableView {
     /// The layout is asked for here as well, rather than trusting a frame change to ask for one.
     override func setFrameSize(_ newSize: NSSize) {
         let widthMoved = newSize.width != frame.width
-        if newSize.height != frame.height {
+        let heightMoved = newSize.height != frame.height
+        if heightMoved {
             lastResize = DocumentResize(from: frame.height, to: newSize.height, at: CACurrentMediaTime())
         }
         let wasResizing = isResizingDocument
         isResizingDocument = true
         super.setFrameSize(newSize)
         isResizingDocument = wasResizing
-        if widthMoved { needsLayout = true }
+        if widthMoved || heightMoved { needsLayout = true }
+        if heightMoved { didResizeDocument?() }
     }
 
     /// Whether AppKit is changing the document's size right now. A clip view moving inside that
@@ -101,6 +108,7 @@ final class TranscriptTableView: NSTableView {
             didChangeWidth?()
         }
         alignRowOrigins()
+        didLayout?()
     }
 
     func alignRowOrigins() {
