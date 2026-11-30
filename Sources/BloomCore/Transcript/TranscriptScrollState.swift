@@ -56,10 +56,15 @@ public struct TranscriptScrollState: Equatable, Sendable {
         case .navigated(let place):
             self.place = place
         case .clipMoved(let place, let writers):
-            // A move made while geometry was changing is never a gesture, even under the hand.
-            guard writers == .reader else { return }
+            guard Self.isReaderMove(writers) else { return }
             self.place = place
         }
+    }
+
+    /// Whether a move of the clip view is the reader's own, and so the only kind that changes the
+    /// place. A move made while geometry was changing is never a gesture, even under the hand.
+    public static func isReaderMove(_ writers: TranscriptClipMove.Writers) -> Bool {
+        writers == .reader
     }
 
     /// The clip view origin this place resolves to, or nil when nothing should be written: a pane
@@ -72,18 +77,19 @@ public struct TranscriptScrollState: Equatable, Sendable {
         )
     }
 
-    /// The one reading of a clip view origin, made after a reader's gesture. Nil from a pane with
-    /// no height, where the end is the whole content and any row is a guess.
+    /// The one reading of a clip view origin, made after a reader's gesture, through the row the
+    /// place is to be kept by. Nil from a pane with no height, where the end is the whole content
+    /// and any row is a guess.
     public static func read(
-        offset: Double, topRow: TranscriptEntryID?, in geometry: Geometry
+        offset: Double, row: TranscriptEntryID?, in geometry: Geometry
     ) -> Place? {
         guard TranscriptAnchor.canPlace(viewportHeight: geometry.viewportHeight) else { return nil }
         let isAtEnd = TranscriptAnchor.isAtEnd(
             offset: offset, contentHeight: geometry.contentHeight, viewportHeight: geometry.viewportHeight
         )
         if isAtEnd { return .end }
-        guard let topRow, let frame = geometry.frame(topRow) else { return nil }
-        return .row(topRow, delta: TranscriptAnchor.delta(rowTop: frame.top, viewportTop: offset))
+        guard let row, let frame = geometry.frame(row) else { return nil }
+        return .row(row, delta: TranscriptAnchor.delta(rowTop: frame.top, viewportTop: offset))
     }
 
     private func target(in geometry: Geometry) -> Double? {

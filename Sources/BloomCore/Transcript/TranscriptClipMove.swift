@@ -14,7 +14,8 @@ public enum TranscriptClipMove {
         public static let table = Writers(rawValue: 1 << 0)
         /// A frame of the live end follower.
         public static let follower = Writers(rawValue: 1 << 1)
-        /// AppKit keeping the origin inside a document that is changing size.
+        /// The document changing size: AppKit keeping the origin inside it, or the table being told
+        /// new row heights.
         public static let documentResize = Writers(rawValue: 1 << 2)
         /// The pane itself changing size.
         public static let viewportResize = Writers(rawValue: 1 << 3)

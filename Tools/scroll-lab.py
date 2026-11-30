@@ -886,7 +886,7 @@ def judge(record, places):
     entry = {"label": label, "scenario": scenario, "corpus": corpus, "phase": phase, "kind": step["kind"],
              "seconds": record["t1"] - record["t0"], "frames": frame_stats(frames),
              "document": document_moves(frames), "place": place, "failures": [],
-             "calls": {name: calls for name, calls in record.get("calls", {}).items() if name in CALLS}}
+             "calls": {name: calls for name, calls in record.get("calls", {}).items() if name in CALLS + PLACE_EVENTS}}
     failures = entry["failures"]
     if result.get("error"):
         failures.append(f"étape impossible : {result['error']}")
@@ -1137,6 +1137,7 @@ def report(directory):
     hold_table(runs, builds, lines)
     fold_table(runs, builds, lines)
     calls_table(runs, builds, lines)
+    place_table(runs, builds, lines)
     document_table(runs, builds, lines)
     text = "\n".join(lines)
     Path(directory, "report.md").write_text(text)
@@ -1353,8 +1354,8 @@ def calls_table(runs, builds, lines):
               "`keepPlace` contient ses `putEnd`, qui contiennent leurs `measureExactly`, "
               "qui contiennent leurs `row.measure`.", "",
               "| scénario | appel | " + " | ".join(builds) + " |", "|---|---|" + "---|" * len(builds)]
-    keys = sorted({(entry["scenario"], name) for run in runs for entry in run["steps"] for name in entry["calls"]},
-                  key=lambda key: (key[0], CALLS.index(key[1])))
+    keys = sorted({(entry["scenario"], name) for run in runs for entry in run["steps"] for name in entry["calls"]
+                   if name in CALLS}, key=lambda key: (key[0], CALLS.index(key[1])))
     if not keys:
         lines[-4:] = ["Aucun compte d'appels dans ces runs : builds antérieurs au comptage."]
     for scenario, name in keys:
@@ -1370,6 +1371,39 @@ def calls_table(runs, builds, lines):
             total = median([sum(call["totalMs"] for call in calls) for calls in per_run])
             longest = max(call.get("maxMs", 0.0) for calls in per_run for call in calls)
             cells.append(f"{count:.0f}, {total:.0f} ms ({longest:.0f})")
+        lines.append(f"| {scenario} | {name} | " + " | ".join(cells) + " |")
+    lines.append("")
+
+
+PLACE_EVENTS = ("transcript.place.divergence", "transcript.place.missedReader", "transcript.move.readerInResize",
+                "transcript.move.unclaimed")
+
+
+def place_table(runs, builds, lines):
+    """The reader's place held as state beside the clip view: how often each scenario showed the screen
+    at rest somewhere else than the state, the hand missed by the reader rule, a move under the hand
+    during a resize, and a move nobody claimed."""
+    lines += ["## Place du lecteur (état fantôme)", "",
+              "événements par scénario, médiane des runs. `divergence` : au repos, l'écran est à plus de 8 pt "
+              "de la place tenue. `missedReader` : sous la main, la place avait manqué un pas du lecteur. "
+              "`readerInResize` : un mouvement sous la main pendant un redimensionnement. `unclaimed` : un "
+              "mouvement que personne ne réclame. n/a : aucun événement dans tout le run.", "",
+              "| scénario | événement | " + " | ".join(builds) + " |", "|---|---|" + "---|" * len(builds)]
+    counted = {build: any(name in PLACE_EVENTS for run in by_build(runs, build) for entry in run["steps"]
+                          for name in entry["calls"]) for build in builds}
+    keys = sorted({(entry["scenario"], name) for run in runs for entry in run["steps"] for name in entry["calls"]
+                   if name in PLACE_EVENTS}, key=lambda key: (key[0], PLACE_EVENTS.index(key[1])))
+    if not keys:
+        lines[-4:] = ["Aucun événement de place dans ces runs : zéro partout, ou builds antérieurs à l'état fantôme."]
+    for scenario, name in keys:
+        cells = []
+        for build in builds:
+            if not counted[build]:
+                cells.append("n/a")
+                continue
+            per_run = [sum(entry["calls"].get(name, {}).get("passes", 0) for entry in run["steps"]
+                           if entry["scenario"] == scenario) for run in by_build(runs, build)]
+            cells.append(f"{median(per_run):g}")
         lines.append(f"| {scenario} | {name} | " + " | ".join(cells) + " |")
     lines.append("")
 
