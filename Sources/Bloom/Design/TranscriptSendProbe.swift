@@ -34,6 +34,9 @@ enum TranscriptSendProbe {
         }
     }
 
+    private static let answerHeight: CGFloat = 400
+    private static let framesBeforeStop = 3
+
     private static func run() async {
         let controller = TranscriptTableController()
         let follower = TranscriptLiveEndFollower()
@@ -89,13 +92,14 @@ enum TranscriptSendProbe {
             let visible = held.includingAppendedRows(previousCount: 1, rowCount: phase >= 2 ? 2 : 1)
             if visible.end == 2 { rows.append(message(.row(101), visible: true)) }
             let activityHeight = TranscriptLayout.rowHeight + TranscriptLayout.block
-            if phase == 3 { rows.append(entry(.row(102), text: "Completed", height: activityHeight)) }
+            if phase >= 3 { rows.append(entry(.row(102), text: "Completed", height: activityHeight)) }
+            if phase >= 4 { rows.append(entry(.row(103), text: "Answer", height: Self.answerHeight)) }
             rows.append(message(.sending, visible: phase == 1))
             let showsActivity = phase > 0 && phase < 3
             rows.append(TranscriptTableEntry(
                 id: .streaming, contentKey: TranscriptContentKey { $0.combine("activity"); $0.combine(showsActivity) },
                 minimumHeight: showsActivity ? activityHeight : 0,
-                fixedHeight: phase == 3 ? 0 : nil,
+                fixedHeight: phase >= 3 ? 0 : nil,
                 content: {
                     AnyView(ActivityRow(activity: activity)
                         .frame(minHeight: showsActivity ? activityHeight : 0))
@@ -193,6 +197,19 @@ enum TranscriptSendProbe {
         if let low = heights.min(), let high = heights.max() {
             check(high - low <= 1, "temporary and saved message handoff exposed a transient height")
         }
+        // A follower that stops owning the end mid travel, as six did in real use with nobody
+        // having moved: the place is still the end, so the table pins it rather than leave it.
+        host.rootView = root(phase: 4)
+        host.layoutSubtreeIfNeeded()
+        for _ in 0..<Self.framesBeforeStop {
+            follower.advance(at: CACurrentMediaTime())
+            try? await Task.sleep(for: .milliseconds(8))
+        }
+        let behind = scroll.distanceFromEnd
+        follower.stop()
+        host.layoutSubtreeIfNeeded()
+        check(behind > 1, "the follower had no travel left to stop")
+        check(scroll.distanceFromEnd <= 1, "a follower stopped mid travel left the view behind the end")
         check(!window.isVisible, "the probe displayed a window")
         follower.stop()
         let result: [String: Any] = [
