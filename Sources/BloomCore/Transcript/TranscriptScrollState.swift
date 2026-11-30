@@ -45,11 +45,9 @@ public struct TranscriptScrollState: Equatable, Sendable {
         }
     }
 
-    /// Nil until a navigation or the reader names one: a pane just pointed at a conversation stands
-    /// at its top row, which is nobody's place, and writes nothing.
-    public private(set) var place: Place?
+    public private(set) var place: Place
 
-    public init(place: Place? = .end) {
+    public init(place: Place = .end) {
         self.place = place
     }
 
@@ -73,12 +71,11 @@ public struct TranscriptScrollState: Equatable, Sendable {
     /// the rubber band included, and the follower's while it travels there. A row is written under
     /// the hand too, or the text slides as the rows above it are measured.
     public func isWritable(underHand: Bool, followerHoldsEnd: Bool) -> Bool {
-        guard place == .end else { return place != nil }
-        return !underHand && !followerHoldsEnd
+        place != .end || (!underHand && !followerHoldsEnd)
     }
 
-    /// The clip view origin this place resolves to, or nil when nothing should be written: no place
-    /// yet, a pane with no height, or a row that is not in the table. The place is kept either way.
+    /// The clip view origin this place resolves to, or nil when nothing should be written: a pane
+    /// with no height, or a row that is not in the table. The place is kept either way.
     public func origin(in geometry: Geometry) -> Double? {
         guard TranscriptAnchor.canPlace(viewportHeight: geometry.viewportHeight),
               let target = target(in: geometry) else { return nil }
@@ -105,8 +102,6 @@ public struct TranscriptScrollState: Equatable, Sendable {
 
     private func target(in geometry: Geometry) -> Double? {
         switch place {
-        case nil:
-            return nil
         case .end:
             return TranscriptAnchor.end(
                 contentHeight: geometry.contentHeight, viewportHeight: geometry.viewportHeight

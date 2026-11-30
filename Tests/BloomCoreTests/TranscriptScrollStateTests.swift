@@ -178,18 +178,6 @@ struct TranscriptScrollStateTests {
         #expect(read == .row(.row(48), delta: Self.rowHeight * 48 - Self.end(of: geometry)))
     }
 
-    @Test("a pane nobody has placed writes nothing until a navigation or the reader names a place")
-    func unplaced() throws {
-        var state = State(place: nil)
-        let geometry = Self.stacked(rows: 50)
-        state.apply(.clipMoved(to: .row(.row(0), delta: 0), by: .table))
-        #expect(state.origin(in: geometry) == nil)
-        #expect(!state.isWritable(underHand: false, followerHoldsEnd: false))
-        let read = try #require(State.read(offset: Self.rowHeight * 10, row: .row(10), in: geometry))
-        state.apply(.clipMoved(to: read, by: .reader))
-        #expect(state.origin(in: geometry) == Self.rowHeight * 10)
-    }
-
     /// Measured in the lab on a long upward trackpad sweep: 351 of 453 misses were a row above the
     /// reader remeasured mid gesture, with the text sliding by the correction.
     @Test("under the hand a row is still written and the end never is")
