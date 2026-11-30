@@ -63,6 +63,7 @@ enum TranscriptAppendProbe {
         if ProbeHarness.isPresent("--append-return-probe"),
            let coordinator = hold.delegate as? TranscriptTable.Coordinator {
             coordinator.releaseEnd()
+            (hold.scroll as? TranscriptScrollView)?.readerWillScroll()
             hold.scroll.contentView.scroll(to: .zero)
             hold.scroll.reflectScrolledClipView(hold.scroll.contentView)
             try? await Task.sleep(for: .seconds(2))

@@ -598,6 +598,12 @@ final class LinkTextView: NSTextView, HoverQuickLookSource {
         layout.drawGlyphs(forGlyphRange: glyphs, at: origin)
     }
 
+    /// Paging or an arrow moving the selection scrolls the transcript, and is the reader's.
+    override func keyDown(with event: NSEvent) {
+        enclosingTranscriptScroll?.keyWillScroll(event)
+        super.keyDown(with: event)
+    }
+
     override func resignFirstResponder() -> Bool {
         let resigned = super.resignFirstResponder()
         guard resigned, answerSelection != nil || conversationSelection != nil else { return resigned }

@@ -181,7 +181,8 @@ final class TranscriptTableController {
 /// still scrolls sideways.
 final class TranscriptScrollView: NSScrollView {
     var didResizeViewport: (() -> Void)?
-    var onUserWheel: (() -> Void)?
+    /// The reader is about to scroll: a wheel, or a key in a view of the transcript.
+    var onReaderScroll: (() -> Void)?
     /// The two writers of the clip view that are neither the table nor a reader, said while they
     /// write so a move can be told from one nobody made. See `Coordinator.noteClipMove`.
     private(set) var isResizingViewport = false
@@ -190,8 +191,18 @@ final class TranscriptScrollView: NSScrollView {
     override func scrollWheel(with event: NSEvent) {
         // Some mice never send live-scroll notifications. Claim the gesture before AppKit moves
         // the clip view, while the old end hold can still be released without a competing snap.
-        if event.scrollingDeltaY != 0 || event.scrollingDeltaX != 0 { onUserWheel?() }
+        if event.scrollingDeltaY != 0 || event.scrollingDeltaX != 0 { readerWillScroll() }
         super.scrollWheel(with: event)
+    }
+
+    /// The reader is about to move the view. Claimed before AppKit moves it, because a move
+    /// nobody claims is put back.
+    func readerWillScroll() { onReaderScroll?() }
+
+    /// Said by a view of the transcript holding the keyboard, before a key reaches AppKit: a key
+    /// pages with no live scroll at all.
+    func keyWillScroll(_ event: NSEvent) {
+        if TranscriptClipMove.isScrollKey(event.keyCode) { readerWillScroll() }
     }
 
     override func setFrameSize(_ newSize: NSSize) {
@@ -205,6 +216,18 @@ final class TranscriptScrollView: NSScrollView {
 
     override func wantsForwardedScrollEvents(for axis: NSEvent.GestureAxis) -> Bool {
         axis == .vertical
+    }
+}
+
+extension NSView {
+    /// The transcript this view is drawn in, past any scroll view of its own such as a code fence.
+    var enclosingTranscriptScroll: TranscriptScrollView? {
+        var ancestor = superview
+        while let current = ancestor {
+            if let transcript = current as? TranscriptScrollView { return transcript }
+            ancestor = current.superview
+        }
+        return nil
     }
 }
 
@@ -518,7 +541,7 @@ struct TranscriptTable: NSViewRepresentable {
             (table as? TranscriptTableView)?.didLayout = { [weak self] in self?.tableLaidOut() }
             if let scroll = scroll as? TranscriptScrollView {
                 scroll.didResizeViewport = { [weak self] in self?.viewportDidResize() }
-                scroll.onUserWheel = { [weak self] in self?.wheelScrolled() }
+                scroll.onReaderScroll = { [weak self] in self?.readerScrolled() }
             }
             scroll.contentView.postsBoundsChangedNotifications = true
             scroll.postsFrameChangedNotifications = true
@@ -1544,6 +1567,9 @@ struct TranscriptTable: NSViewRepresentable {
             guard from != clip.origin.y else { return }
             let now = CACurrentMediaTime()
             let writers = clipWriters(viewportMoved: viewportMoved, at: now)
+            // A gesture lasts while its own animation moves the view: a wheel with no phases and a
+            // key both animate for longer than the quiet window after their last event.
+            if TranscriptScrollState.isReaderMove(writers) { lastLiveScroll = now }
             lastMove = ClipMove(from: from, to: clip.origin.y, writers: writers, at: now)
             let unexplained = TranscriptClipMove.isUnexplained(
                 from: Double(from), to: Double(clip.origin.y), writers: writers
@@ -1555,12 +1581,12 @@ struct TranscriptTable: NSViewRepresentable {
             let session = shownSession?.rawValue ?? "-"
             let state = "holding the end: \(holdsEnd), follower driving: \(isFollowerDriving), "
                 + "held: \(holdView?.isHolding == true)"
-            let event = TranscriptScrollEvidence.lastEvent()
+            let evidence = moveEvidence()
             Log.transcript.notice("""
                 unexplained move in \(session, privacy: .public) from \(from, privacy: .public) to \
                 \(clip.origin.y, privacy: .public) of \(document, privacy: .public)pt, viewport \
-                \(clip.height, privacy: .public)pt, \(state, privacy: .public), last event: \
-                \(event, privacy: .public), unsaid before: \(unsaid, privacy: .public)
+                \(clip.height, privacy: .public)pt, put back, \(state, privacy: .public); \
+                \(evidence, privacy: .public); unsaid before: \(unsaid, privacy: .public)
                 """)
             if !thrown { sayStack(as: "move stack") }
         }
@@ -1575,12 +1601,15 @@ struct TranscriptTable: NSViewRepresentable {
             if isNotingHeights || isApplyingWarmHeights { writers.insert(.documentResize) }
             if viewportMoved || scroll?.isResizingViewport == true { writers.insert(.viewportResize) }
             // Momentum goes on a moment after the last wheel event, as `watchForQuiet` allows.
-            if isLiveScrolling || now - lastLiveScroll < Self.quietSeconds { writers.insert(.reader) }
-            return writers
+            let readerHolds = isLiveScrolling || now - lastLiveScroll < Self.quietSeconds
+            // Asked only where it decides anything, as it asks the window server: not on every
+            // frame of a flick.
+            let buttonHeld = writers.isEmpty && !readerHolds && NSEvent.pressedMouseButtons != 0
+            return TranscriptClipMove.claimed(writers, readerHolds: readerHolds, buttonHeld: buttonHeld)
         }
 
-        /// What had just changed under an end let go by position, in the words of one log line.
-        private func releaseEvidence() -> String {
+        /// What had just changed under a move nobody claimed, in the words of one log line.
+        private func moveEvidence() -> String {
             var parts: [String] = []
             if let move = lastMove {
                 parts.append(
@@ -1797,31 +1826,21 @@ struct TranscriptTable: NSViewRepresentable {
             place.apply(.navigated(.row(clicked.id, delta: Double(clicked.delta))))
         }
 
-        /// Until gestures are claimed one by one, a move nobody claims is the reader's: a key pages
-        /// with no live scroll, and a reader on it must still be able to scroll up and stay there.
+        /// The reader's move names the place. A move nobody claims is put back at the next layout:
+        /// family B, a row's text view scrolling itself into view at the end of a live resize,
+        /// took every pane off its end that way.
         private func followPlace(by writers: TranscriptClipMove.Writers, unexplained: Bool) {
             if unexplained { PaneLayoutTiming.count("transcript.move.unclaimed") }
             if writers.contains(.reader), !writers.isDisjoint(with: [.documentResize, .viewportResize]) {
                 PaneLayoutTiming.count("transcript.move.readerInResize")
             }
-            let claimed: TranscriptClipMove.Writers = writers.isEmpty ? .reader : writers
-            guard TranscriptScrollState.isReaderMove(claimed), let read = readPlace() else { return }
-            let leavesEnd = holdsEnd && read != .end
-            place.apply(.clipMoved(to: read, by: claimed))
-            if leavesEnd, writers.isEmpty { sayEndReleasedByPosition() }
-        }
-
-        /// The line family B was found by: an end taken away by a move nobody claimed.
-        private func sayEndReleasedByPosition() {
-            let shown = currentGeometry
-            let session = shownSession?.rawValue ?? "-"
-            let evidence = releaseEvidence()
-            Log.transcript.notice("""
-                end released in \(session, privacy: .public): moved to \(shown.offset, privacy: .public) of \
-                \(shown.contentHeight, privacy: .public)pt, viewport \(shown.viewportHeight, privacy: .public)pt; \
-                \(evidence, privacy: .public)
-                """)
-            sayStack(as: "release stack")
+            if writers.isEmpty {
+                reconcileIsOwed = true
+                tableView?.needsLayout = true
+                return
+            }
+            guard TranscriptScrollState.isReaderMove(writers), let read = readPlace() else { return }
+            place.apply(.clipMoved(to: read, by: writers))
         }
 
         /// Under the hand the place is read again before anything moves, so a step of the hand that
@@ -1913,7 +1932,7 @@ struct TranscriptTable: NSViewRepresentable {
             onLiveScrollChange?(true)
         }
 
-        private func wheelScrolled() {
+        private func readerScrolled() {
             lastLiveScroll = CACurrentMediaTime()
             guard !isLiveScrolling else { return }
             liveScrollBegan()
