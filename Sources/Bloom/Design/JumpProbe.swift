@@ -186,6 +186,8 @@ enum JumpProbe {
     /// some callers, and an animated move would still be running when the jump is asked for.
     private static func put(_ scroll: NSScrollView, at origin: CGFloat) {
         let clip = scroll.contentView
+        // As a reader, or the table puts a move nobody claims back.
+        (scroll as? TranscriptScrollView)?.readerWillScroll()
         clip.setBoundsOrigin(NSPoint(x: clip.bounds.origin.x, y: origin))
         scroll.reflectScrolledClipView(clip)
     }
