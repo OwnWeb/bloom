@@ -483,7 +483,7 @@ GESTURES = {
 CLIMBS = {"molette": ["texte", "sousagents"], "trackpad": LONG, "frenetique": ["markdown", "outils"]}
 ALL_SCENARIOS = ["arrivee", "bascule", "molette", "trackpad", "frenetique", "saut", "redimension", "direct", "fleuve",
                  "direct-longue", "retour", "derive", "onglet", "neuve", "largeur", "vivant", "repli", "flux",
-                 "flux-lecture"]
+                 "flux-lecture", "clavier"]
 # Corpora whose workspace gets a second chat, so the pane can leave a conversation for another tab.
 TABBED = ["outils", "longue", "markdown", "neuve"]
 
@@ -546,6 +546,18 @@ def plan(manifest_path, output, size, scenarios):
             step("jump", f"saut/{name}/jump")
             step("rest", f"saut/{name}/rest-end", ms=1500)
             step("capture", f"saut/{name}/end", ocr=[LAST_MARK])
+    if "clavier" in scenarios:
+        # A reader who clicked into an answer pages up with the keyboard, and has to stay there.
+        for name in ["texte", "markdown"]:
+            prefix = f"clavier/{name}"
+            visit(name, f"{prefix}/select")
+            step("jump", f"{prefix}/to-end")
+            step("rest", f"{prefix}/rest-end", ms=1000)
+            step("key", f"{prefix}/page-up", key="pageUp", count=3, intervalMs=300)
+            step("rest", f"{prefix}/rest-up", ms=1500)
+            step("key", f"{prefix}/page-down", key="pageDown", count=1, intervalMs=300)
+            step("rest", f"{prefix}/rest-down", ms=1500)
+            step("jump", f"{prefix}/back-to-end")
     if "redimension" in scenarios:
         for name in ["texte", "markdown"]:
             visit(name, f"redimension/{name}/select")
@@ -893,6 +905,8 @@ def judge(record, places):
     kind = step["kind"]
     if kind in ("wheel", "trackpad"):
         judge_gesture(entry, step, result, frames)
+    elif kind == "key":
+        judge_key(entry, step, result, place)
     elif kind in ("select", "jump"):
         # The first frame counts too: a conversation built whole holds the thread before it draws.
         first = (frames[0][0] - record["t0"]) * 1000 if frames else 0.0
@@ -974,6 +988,21 @@ def end_failures(place):
     if place.get("fromEnd", 0) > 4:
         return [f"lâche la fin ({place['fromEnd']:.0f} pt du bas)"]
     return []
+
+
+# A key that moved the view less than this moved nothing: a clip view's rounding, not a page.
+KEY_MOVED_PT = 1
+
+
+def judge_key(entry, step, result, place):
+    """A page up has to move the view and leave it there. Put straight back, it is a key the
+    transcript did not know was the reader's."""
+    furthest, moved = result.get("furthest", 0), result.get("moved", 0)
+    entry["key"] = {"furthest": furthest, "moved": moved}
+    if furthest < KEY_MOVED_PT:
+        entry["failures"].append("mesure invalide : la touche n'a rien bougé")
+    elif abs(moved) < KEY_MOVED_PT or (step.get("key") == "pageUp" and place.get("fromEnd", 0) <= 4):
+        entry["failures"].append(f"page reprise ({furthest:.0f} pt parcourus, {moved:.0f} pt gardés)")
 
 
 def judge_rest(entry, scenario, phase, result, frames, place):
