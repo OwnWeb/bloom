@@ -262,6 +262,7 @@ private final class ScrollLabRun: NSObject {
         case "capture": result = await capture(step)
         case "jump": result = await jump()
         case "drift": result = await drift(step)
+        case "key": result = await key(step)
         case "append": result = startAppending(step)
         case "appendStop":
             // Waited for, so a row already on its way does not land in the rest that follows.
@@ -279,6 +280,8 @@ private final class ScrollLabRun: NSObject {
             "rootRelayouts": ScrollLabRootRelayouts.count - firstRootRelayout,
             "calls": PaneLayoutTiming.summary(),
         ]
+        // Which placement ran when, so a slow arrival can be read call by call.
+        if kind == "select" { record["timeline"] = PaneLayoutTiming.timeline() }
         record["place"] = place()
         write(record)
     }
@@ -568,6 +571,51 @@ private final class ScrollLabRun: NSObject {
         let settled = await settle(timeout: 8000)
         return ["pressed": true, "settledAt": settled.at, "stable": settled.stable, "shifts": settled.shifts,
                 "atEnd": (scroll?.labDistanceFromEnd ?? 1) <= 1]
+    }
+
+    // MARK: - Paging with the keyboard
+
+    private static let pageKeys: [String: (code: UInt16, character: Int)] = [
+        "pageUp": (116, NSPageUpFunctionKey), "pageDown": (121, NSPageDownFunctionKey),
+    ]
+    private static let keySampleMs = 8
+
+    /// A reader who clicked into an answer and pages with the keyboard. The text view under the
+    /// centre of the transcript becomes this window's first responder, which takes focus from
+    /// nothing since the window is never key, and is handed the presses as the wheel is handed its
+    /// events. The furthest the view went is kept apart from where it ended, so a key that moved
+    /// nothing is told from a page put straight back.
+    private func key(_ step: [String: Any]) async -> [String: Any] {
+        resolveScrollView()
+        guard let scroll, let window, let content = window.contentView else { return ["error": "no transcript"] }
+        let name = step["key"] as? String ?? "pageUp"
+        guard let key = Self.pageKeys[name], let scalar = UnicodeScalar(key.character) else {
+            return ["error": "unknown key \(name)"]
+        }
+        let centre = scroll.convert(CGPoint(x: scroll.bounds.midX, y: scroll.bounds.midY), to: nil)
+        var view = content.hitTest(content.convert(centre, from: nil))
+        while let current = view, !(current is LinkTextView) { view = current.superview }
+        guard let text = view as? LinkTextView else { return ["error": "no text view under the centre"] }
+        _ = window.makeFirstResponder(text)
+        defer { _ = window.makeFirstResponder(nil) }
+        let characters = String(Character(scalar))
+        let before = scroll.contentView.bounds.origin.y
+        var furthest: CGFloat = 0
+        let samples = max(1, milliseconds(step["intervalMs"], or: 300) / Self.keySampleMs)
+        for _ in 0..<milliseconds(step["count"], or: 1) {
+            guard let event = NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [.function],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, characters: characters, charactersIgnoringModifiers: characters,
+                isARepeat: false, keyCode: key.code
+            ) else { return ["error": "no key event"] }
+            text.keyDown(with: event)
+            for _ in 0..<samples {
+                furthest = max(furthest, abs(scroll.contentView.bounds.origin.y - before))
+                try? await Task.sleep(for: .milliseconds(Self.keySampleMs))
+            }
+        }
+        return ["moved": Double(scroll.contentView.bounds.origin.y - before), "furthest": Double(furthest)]
     }
 
     /// The view moved by the program a few points a frame, with no event at all, so a cost that
