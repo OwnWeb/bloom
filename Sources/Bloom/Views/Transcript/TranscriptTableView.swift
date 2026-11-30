@@ -45,6 +45,12 @@ final class TranscriptTableView: NSTableView {
         conversation.selectAll()
     }
 
+    /// The table holds the keyboard while the conversation holds a selection, and pages from here.
+    override func keyDown(with event: NSEvent) {
+        enclosingTranscriptScroll?.keyWillScroll(event)
+        super.keyDown(with: event)
+    }
+
     @objc func copy(_ sender: Any?) {
         guard let text = conversation?.selectedText else { return }
         TranscriptLink.copy(text)

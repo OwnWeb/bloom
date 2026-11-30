@@ -40,6 +40,15 @@ public enum TranscriptClipMove {
         writers.isEmpty && abs(to - from) > slack
     }
 
+    /// Who moved the clip view once the reader is read into what was sampled. `readerHolds` is a
+    /// gesture under way, a key's included; a held button with nothing else writing is a selection
+    /// dragged past the edge. Anything else nobody claims is put back, which is family B.
+    public static func claimed(_ sampled: Writers, readerHolds: Bool, buttonHeld: Bool) -> Writers {
+        if readerHolds { return sampled.union(.reader) }
+        if buttonHeld, sampled.isEmpty { return .reader }
+        return sampled
+    }
+
     /// Whether a key scrolls a table through the responder chain. The log says only this about a
     /// key, never which one it was.
     public static func isScrollKey(_ keyCode: UInt16) -> Bool {

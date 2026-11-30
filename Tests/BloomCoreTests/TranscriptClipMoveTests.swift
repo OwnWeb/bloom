@@ -49,4 +49,26 @@ struct TranscriptClipMoveTests {
         #expect(afterTheWindow == 2)
         #expect(afterAQuietWindow == 0)
     }
+
+    @Test("a move nobody claims stays nobody's, and is put back")
+    func unclaimedIsNobodys() {
+        #expect(TranscriptClipMove.claimed([], readerHolds: false, buttonHeld: false).isEmpty)
+    }
+
+    @Test("a selection dragged past the edge carries the view as the reader, a resize under it does not")
+    func heldButton() {
+        #expect(TranscriptClipMove.claimed([], readerHolds: false, buttonHeld: true) == .reader)
+        #expect(TranscriptClipMove.claimed(.viewportResize, readerHolds: false, buttonHeld: true) == .viewportResize)
+    }
+
+    /// A clamp made while a gesture runs carries the reader beside the resize, and is not a step of
+    /// the hand: only a move with nothing else writing changes the place.
+    @Test("under a gesture every move carries the reader, and only one with nothing else is its own")
+    func underAGesture() {
+        let alone = TranscriptClipMove.claimed([], readerHolds: true, buttonHeld: false)
+        let clamped = TranscriptClipMove.claimed(.documentResize, readerHolds: true, buttonHeld: false)
+        #expect(TranscriptScrollState.isReaderMove(alone))
+        #expect(clamped == [.documentResize, .reader])
+        #expect(!TranscriptScrollState.isReaderMove(clamped))
+    }
 }

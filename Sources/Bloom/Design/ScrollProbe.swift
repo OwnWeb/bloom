@@ -283,6 +283,8 @@ enum ScrollProbe {
 
     private static func nudge(_ scroll: NSScrollView) {
         let origin = scroll.contentView.bounds.origin
+        // As a reader, or the table puts a move nobody claims back.
+        (scroll as? TranscriptScrollView)?.readerWillScroll()
         scroll.contentView.setBoundsOrigin(CGPoint(x: origin.x, y: max(0, origin.y - 1)))
         scroll.reflectScrolledClipView(scroll.contentView)
     }
@@ -332,6 +334,7 @@ enum ScrollProbe {
         while (direction > 0 && offset < to) || (direction < 0 && offset > to) {
             offset += step * direction
             offset = direction > 0 ? min(offset, to) : max(offset, to)
+            (scroll as? TranscriptScrollView)?.readerWillScroll()
             scroll.contentView.setBoundsOrigin(
                 CGPoint(x: scroll.contentView.bounds.origin.x, y: offset)
             )
