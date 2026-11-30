@@ -267,7 +267,10 @@ run() {
   done
   for (( pass = 1; pass <= repeat; pass++ )); do
     for size in "${size_list[@]}"; do
-      for index in {1..${#commits}}; do
+      # Rotated every pass: the first build of a pass was measured a frame faster on the same
+      # binary, which read as a regression in whichever build came second.
+      for turn in {1..${#commits}}; do
+        index=$(( (turn + pass - 2) % ${#commits} + 1 ))
         commit="${commits[$index]}" label="${labels[$index]}"
         directory="$out/$commit-$size-$pass"
         mkdir -p "$directory"
@@ -312,7 +315,10 @@ stream() {
     for corpus in "${(@s:,:)corpora}"; do
       workspace="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["corpora"][sys.argv[2]]["workspace"])' \
         "$out/corpus/corpus.json" "$corpus")"
-      for index in {1..${#commits}}; do
+      # Rotated every pass: the first build of a pass was measured a frame faster on the same
+      # binary, which read as a regression in whichever build came second.
+      for turn in {1..${#commits}}; do
+        index=$(( (turn + pass - 2) % ${#commits} + 1 ))
         commit="${commits[$index]}" label="${labels[$index]}"
         directory="$out/$commit-$corpus-$pass"
         mkdir -p "$directory"
