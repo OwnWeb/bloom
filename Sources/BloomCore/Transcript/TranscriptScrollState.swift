@@ -45,9 +45,11 @@ public struct TranscriptScrollState: Equatable, Sendable {
         }
     }
 
-    public private(set) var place: Place
+    /// Nil until a navigation or the reader names one: a pane just pointed at a conversation stands
+    /// at its top row, which is nobody's place, and writes nothing.
+    public private(set) var place: Place?
 
-    public init(place: Place = .end) {
+    public init(place: Place? = .end) {
         self.place = place
     }
 
@@ -67,8 +69,16 @@ public struct TranscriptScrollState: Equatable, Sendable {
         writers == .reader
     }
 
-    /// The clip view origin this place resolves to, or nil when nothing should be written: a pane
-    /// with no height, or a row that is not in the table. The place is kept either way.
+    /// Whether the table may write this place now. The end is the hand's while it holds the view,
+    /// the rubber band included, and the follower's while it travels there. A row is written under
+    /// the hand too, or the text slides as the rows above it are measured.
+    public func isWritable(underHand: Bool, followerHoldsEnd: Bool) -> Bool {
+        guard place == .end else { return place != nil }
+        return !underHand && !followerHoldsEnd
+    }
+
+    /// The clip view origin this place resolves to, or nil when nothing should be written: no place
+    /// yet, a pane with no height, or a row that is not in the table. The place is kept either way.
     public func origin(in geometry: Geometry) -> Double? {
         guard TranscriptAnchor.canPlace(viewportHeight: geometry.viewportHeight),
               let target = target(in: geometry) else { return nil }
@@ -79,21 +89,24 @@ public struct TranscriptScrollState: Equatable, Sendable {
 
     /// The one reading of a clip view origin, made after a reader's gesture, through the row the
     /// place is to be kept by. Nil from a pane with no height, where the end is the whole content
-    /// and any row is a guess.
+    /// and any row is a guess. `endIsLive` is false for a window drawn short of the newest row,
+    /// whose last row is a row like any other.
     public static func read(
-        offset: Double, row: TranscriptEntryID?, in geometry: Geometry
+        offset: Double, row: TranscriptEntryID?, in geometry: Geometry, endIsLive: Bool = true
     ) -> Place? {
         guard TranscriptAnchor.canPlace(viewportHeight: geometry.viewportHeight) else { return nil }
         let isAtEnd = TranscriptAnchor.isAtEnd(
             offset: offset, contentHeight: geometry.contentHeight, viewportHeight: geometry.viewportHeight
         )
-        if isAtEnd { return .end }
+        if endIsLive, isAtEnd { return .end }
         guard let row, let frame = geometry.frame(row) else { return nil }
         return .row(row, delta: TranscriptAnchor.delta(rowTop: frame.top, viewportTop: offset))
     }
 
     private func target(in geometry: Geometry) -> Double? {
         switch place {
+        case nil:
+            return nil
         case .end:
             return TranscriptAnchor.end(
                 contentHeight: geometry.contentHeight, viewportHeight: geometry.viewportHeight

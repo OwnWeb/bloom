@@ -1342,8 +1342,8 @@ def fold_table(runs, builds, lines):
     lines.append("")
 
 
-CALLS = ("transcript.putEnd", "transcript.keepPlace", "transcript.measureExactly", "transcript.rewidth",
-         "row.measure")
+CALLS = ("transcript.reconcile", "transcript.putEnd", "transcript.keepPlace", "transcript.measureExactly",
+         "transcript.rewidth", "row.measure")
 
 
 def calls_table(runs, builds, lines):
@@ -1351,8 +1351,8 @@ def calls_table(runs, builds, lines):
     step of the redesign can say which of those calls it removed."""
     lines += ["## Appels par scénario (médiane des runs)", "",
               "appels, temps total ms (plus long appel, pire des runs). Les temps s'emboîtent : "
-              "`keepPlace` contient ses `putEnd`, qui contiennent leurs `measureExactly`, "
-              "qui contiennent leurs `row.measure`.", "",
+              "`reconcile` (depuis l'étape 2.2 de la refonte, `keepPlace` avant) contient ses `putEnd`, "
+              "qui contiennent leurs `measureExactly`, qui contiennent leurs `row.measure`.", "",
               "| scénario | appel | " + " | ".join(builds) + " |", "|---|---|" + "---|" * len(builds)]
     keys = sorted({(entry["scenario"], name) for run in runs for entry in run["steps"] for name in entry["calls"]
                    if name in CALLS}, key=lambda key: (key[0], CALLS.index(key[1])))

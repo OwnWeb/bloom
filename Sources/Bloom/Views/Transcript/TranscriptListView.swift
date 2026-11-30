@@ -245,7 +245,8 @@ struct TranscriptListView: View {
         /// site got it wrong the moment a second case named a row.** `revealedSeqs` matched
         /// `.row` alone, so a returning reader, who has been restored through `.rowOffset` since
         /// the anchor delta was added, could have the row they left at the top of the pane folded
-        /// away underneath them: `put(at:)` then finds no index for it and nothing moves at all.
+        /// away underneath them: the place then names a row the table has no index for, and
+        /// nothing moves at all.
         /// A switch with no `default` means the next case that names a row cannot be added without
         /// answering this.
         var seq: Int? {
@@ -288,7 +289,7 @@ struct TranscriptListView: View {
     ///
     /// **The rest is the row this session was OPENED on, and it is worse than cosmetic.** A scroll
     /// can only find a row the table is drawing, so a search hit or the row a returning reader
-    /// left at the top of the pane, folded away, is not a row somewhere off screen: `put(at:)`
+    /// left at the top of the pane, folded away, is not a row somewhere off screen: the place
     /// finds no index, nothing moves, and the reader lands at the top of a conversation they were
     /// meant to be put back into. Which openings name a row is `Opening.seq`'s question, and it is
     /// asked there because asking it here was how the returning reader's case went missing.
@@ -1189,6 +1190,7 @@ struct TranscriptListView: View {
                 follower.seekLiveEnd(false)
             },
             onContentWillChange: { follower.nudge() },
+            followerHoldsEnd: { follower.isFollowing },
             quoteSelection: quoteSelection
         )
         // Text scrolling up used to be cut off hard against the tab strip, a line sliced through
