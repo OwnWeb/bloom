@@ -376,13 +376,11 @@ struct TranscriptTable: NSViewRepresentable {
         private var clipMoveIsScheduled = false
         /// The last layout of a resize, waiting for the width to be still. See `settleWidth`.
         private var resizeWork: Task<Void, Never>?
-        /// A `reconcile` a turn later, after a reflow, a viewport change, the end or a row asked
-        /// for: a table lays a height change out on the pass after it is told. Each only resolves
-        /// the place again, so none can replay a stale one.
-        private var placeWork: Task<Void, Never>?
-        private var viewportWork: Task<Void, Never>?
-        private var endWork: Task<Void, Never>?
-        private var reaimWork: Task<Void, Never>?
+        /// The document changed height since the last `reconcile`, which the table's next layout
+        /// spends. A table lays a height change out on the pass after it is told, so this replaces
+        /// every "once more on the next turn": the place is resolved when the geometry is final,
+        /// rather than when a task happens to run.
+        private var reconcileIsOwed = false
         /// Rows whose height turned out to be wrong once they were drawn, batched so a pass over
         /// the visible rows costs one `noteHeightOfRows` rather than one each.
         ///
@@ -512,6 +510,8 @@ struct TranscriptTable: NSViewRepresentable {
             tableView = table
             scrollView = scroll
             (table as? TranscriptTableView)?.didChangeWidth = { [weak self] in self?.widthChanged() }
+            (table as? TranscriptTableView)?.didResizeDocument = { [weak self] in self?.reconcileIsOwed = true }
+            (table as? TranscriptTableView)?.didLayout = { [weak self] in self?.tableLaidOut() }
             if let scroll = scroll as? TranscriptScrollView {
                 scroll.didResizeViewport = { [weak self] in self?.viewportDidResize() }
                 scroll.onUserWheel = { [weak self] in self?.wheelScrolled() }
@@ -745,17 +745,7 @@ struct TranscriptTable: NSViewRepresentable {
             }
 
             reconcile()
-            if measureSettingMoved {
-                placeWork?.cancel()
-                placeWork = Task { @MainActor [weak self] in
-                    await Task.yield()
-                    guard !Task.isCancelled, let self, !isLiveScrolling else { return }
-                    placeWork = nil
-                    reconcile()
-                    reportGeometry()
-                    scheduleSettle()
-                }
-            }
+            if measureSettingMoved { scheduleSettle() }
             // Off this pass, because this one runs inside `updateNSView` and what it calls writes
             // SwiftUI state. Reporting from here is "Modifying state during view update".
             Task { @MainActor [weak self] in self?.reportGeometry() }
@@ -1292,6 +1282,8 @@ struct TranscriptTable: NSViewRepresentable {
                     PaneLayoutTiming.record("transcript.reconcile", CACurrentMediaTime() - started)
                 }
             }
+            // Afterwards, so that a height its own measuring changes is not owed to it again.
+            defer { reconcileIsOwed = false }
             let writable = place.isWritable(
                 underHand: isLiveScrolling, followerHoldsEnd: followerHoldsEnd?() ?? false
             )
@@ -1299,6 +1291,14 @@ struct TranscriptTable: NSViewRepresentable {
             if holdsEnd { return putEnd() }
             guard let origin = place.origin(in: placeGeometry) else { return }
             put(CGFloat(origin), in: scrollView)
+        }
+
+        /// Spends `reconcileIsOwed`. Not inside a height note or this file's own write, whose callers
+        /// reconcile when they finish: resolving a row there reads AppKit's half-updated row cache.
+        private func tableLaidOut() {
+            guard reconcileIsOwed, !isNotingHeights, !isPutting else { return }
+            reconcile()
+            reportGeometry()
         }
 
         /// Whether the reader's place is the end. Readable through the controller, because the pane
@@ -1377,18 +1377,11 @@ struct TranscriptTable: NSViewRepresentable {
             // hold back the moment it is paused, which is the moment the reader grabbed the view,
             // and obeying that would be this file yanking somebody down as they scroll away.
             guard !isLiveScrolling else { return }
-            // While the follower travels to the end, the end is its to draw: see `reconcile`.
+            // While the follower travels to the end, the end is its to draw: see `reconcile`. The
+            // content it is aimed at may not be laid out yet, a window just moved to the tail or a
+            // bubble drawn on the frame Return was pressed: the layout that changes the end
+            // resolves it again. See `reconcileIsOwed`.
             navigate(to: .end)
-            // **And once more on the next turn**, because the content this one is aimed at may
-            // not have been laid out yet: a window just moved to the tail, a bubble drawn on the
-            // frame Return was pressed, a row inserted in the same update. Each changes where the
-            // end is after the line above has read it.
-            endWork?.cancel()
-            endWork = Task { @MainActor [weak self] in
-                await Task.yield()
-                guard !Task.isCancelled, let self else { return }
-                reconcile()
-            }
         }
 
         /// The place becomes wherever the view stands, which is the end again if it is there.
@@ -1448,32 +1441,19 @@ struct TranscriptTable: NSViewRepresentable {
         func scroll(to entryID: TranscriptEntryID, anchor: UnitPoint) {
             // Somewhere that is not the end, so whatever asked to be at the end has been overruled.
             aimingElsewhere()
+            // A row is aimed at the height the table believes it is. Unfolding 1,381 lines of
+            // setup log and asking for the end of it lands at the height the folded row was
+            // measured at, thousands of points short: `.aimed` is resolved again when the row's
+            // correction lays the document out.
             navigate(to: .aimed(landed(entryID).id, anchor: Double(anchor.y)))
-            // **And once more on the next turn, for the same reason `goToEnd` says it twice.** A
-            // row is scrolled to at the height the table currently believes it is. Unfolding 1,381
-            // lines of setup log and asking for the end of it lands at the height the folded row
-            // was measured at, thousands of points short; the correction arrives one turn later.
-            reaimLater()
         }
 
-        /// The same as above, aimed by a delta rather than by a `UnitPoint`, and it says itself
-        /// twice for the same reason. The delta was measured into the row asked for, not into what
-        /// stands in for it.
+        /// The same as above, aimed by a delta rather than by a `UnitPoint`. The delta was measured
+        /// into the row asked for, not into what stands in for it.
         func scroll(to entryID: TranscriptEntryID, delta: CGFloat) {
             aimingElsewhere()
             let landed = landed(entryID)
             navigate(to: .row(landed.id, delta: landed.isExact ? Double(delta) : 0))
-            reaimLater()
-        }
-
-        private func reaimLater() {
-            reaimWork?.cancel()
-            reaimWork = Task { @MainActor [weak self] in
-                await Task.yield()
-                guard !Task.isCancelled, let self else { return }
-                reaimWork = nil
-                reconcile()
-            }
         }
 
         /// A navigation: the place is named, the screen it shows is measured, and the view put there.
@@ -1922,7 +1902,6 @@ struct TranscriptTable: NSViewRepresentable {
             // The reader outranks every standing claim on this view, including one made by a
             // follower that is about to be paused for exactly this reason.
             aimingElsewhere()
-            reaimWork?.cancel()
             onLiveScrollChange?(true)
         }
 
@@ -2214,17 +2193,11 @@ struct TranscriptTable: NSViewRepresentable {
             if landingIsOwed { land() }
             revealIfOwed()
             guard heights.isReady else { return }
-            viewportWork?.cancel()
-            viewportWork = Task { @MainActor [weak self] in
-                guard !Task.isCancelled, let self, !isLiveScrolling else { return }
-                viewportWork = nil
-                // Layout must finish before measuring the newly exposed rows. In particular,
-                // never place the reader against a transient zero-height clip view.
-                reconcile()
-                (tableView as? TranscriptTableView)?.alignRowOrigins()
-                reportGeometry()
-                scheduleSettle()
-            }
+            // Resolved at the end of the table's layout rather than here, inside the scroll view's
+            // own resize: never against a transient zero-height clip view.
+            reconcileIsOwed = true
+            tableView?.needsLayout = true
+            scheduleSettle()
         }
 
         /// A turn later, because the reveal lays the pane out and this is called from inside the
@@ -2276,13 +2249,12 @@ struct TranscriptTable: NSViewRepresentable {
             owedWork = nil
             owedHeights.removeAll()
             deferredWarmHeights.removeAll()
+            // Entry ids repeat across conversations, so a row named in the one being left would be
+            // found in this one.
             place = TranscriptScrollState(place: nil)
             landingIsOwed = false
+            reconcileIsOwed = false
             revealIsOwed = false
-            // Entry ids repeat across conversations, so a row asked of the one being left would
-            // be found in this one.
-            reaimWork?.cancel()
-            reaimWork = nil
             lastClipOrigin = 0
             lastPutAsked = 0
             // Nothing in the reuse pool belongs to this conversation, whatever key it says it
@@ -2344,16 +2316,6 @@ struct TranscriptTable: NSViewRepresentable {
             // can leave the end short: reported as "sometimes I get placed a little higher and
             // can't reach the bottom anymore". The settle puts the place back once they are in.
             if holdsEnd { scheduleSettle() }
-            // And once more on the next turn, for the reason `goToEnd` says the end twice: a table
-            // lays out a height change on the pass after it is told about it.
-            placeWork?.cancel()
-            placeWork = Task { @MainActor [weak self] in
-                await Task.yield()
-                guard !Task.isCancelled, let self, !isLiveScrolling else { return }
-                placeWork = nil
-                reconcile()
-                reportGeometry()
-            }
             TranscriptHoldCensus.released(estimated: heights.staleCount)
             return true
         }
