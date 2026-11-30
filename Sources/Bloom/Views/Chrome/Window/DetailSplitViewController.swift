@@ -35,6 +35,13 @@ enum PaneLayoutTiming {
         ])
     }
 
+    /// An event that takes no time, counted beside the passes so a lab step can say how often it
+    /// happened.
+    static func count(_ event: String) {
+        guard isEnabled else { return }
+        record(event, 0)
+    }
+
     /// Every pass, as `[startedMs, tookMs]`, for a report that has to say when as well as how long.
     static func timeline() -> [String: [[Double]]] { passes }
 

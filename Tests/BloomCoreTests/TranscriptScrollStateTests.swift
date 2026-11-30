@@ -47,7 +47,7 @@ struct TranscriptScrollStateTests {
         state.apply(.navigated(.end))
         let unlaid = Self.stacked(rows: 112, viewport: 0)
         #expect(state.origin(in: unlaid) == nil)
-        #expect(State.read(offset: 0, topRow: .row(0), in: unlaid) == nil)
+        #expect(State.read(offset: 0, row: .row(0), in: unlaid) == nil)
 
         let laidOut = Self.stacked(rows: 112)
         #expect(state.origin(in: laidOut) == Self.end(of: laidOut))
@@ -93,7 +93,7 @@ struct TranscriptScrollStateTests {
         var state = State()
         let geometry = Self.stacked(rows: 50)
         let nudged = try #require(
-            State.read(offset: Self.end(of: geometry) - nudge, topRow: .row(47), in: geometry)
+            State.read(offset: Self.end(of: geometry) - nudge, row: .row(47), in: geometry)
         )
         #expect(nudged != .end)
         for writers: TranscriptClipMove.Writers in [[], .viewportResize, [.reader, .viewportResize]] {
@@ -111,7 +111,7 @@ struct TranscriptScrollStateTests {
         var state = State()
         let geometry = Self.stacked(rows: 50)
         let rowTop = Double(readerSeq) * Self.rowHeight
-        let read = try #require(State.read(offset: rowTop + intoRow, topRow: readerRow, in: geometry))
+        let read = try #require(State.read(offset: rowTop + intoRow, row: readerRow, in: geometry))
         state.apply(.clipMoved(to: read, by: .reader))
         #expect(state.origin(in: geometry) == rowTop + intoRow)
 
@@ -130,7 +130,7 @@ struct TranscriptScrollStateTests {
     func readerReturnsToTheEnd() throws {
         var state = State(place: .row(.row(10), delta: -120))
         let geometry = Self.stacked(rows: 50)
-        let read = try #require(State.read(offset: Self.end(of: geometry), topRow: .row(48), in: geometry))
+        let read = try #require(State.read(offset: Self.end(of: geometry), row: .row(48), in: geometry))
         state.apply(.clipMoved(to: read, by: .reader))
         let grown = Self.stacked(rows: 70)
         #expect(state.place == .end)
@@ -165,8 +165,8 @@ struct TranscriptScrollStateTests {
     func readings() {
         let geometry = Self.stacked(rows: 50)
         let withinRounding: Double = 0.5
-        let atEnd = State.read(offset: Self.end(of: geometry) - withinRounding, topRow: .row(48), in: geometry)
-        let noRow = State.read(offset: 0, topRow: nil, in: geometry)
+        let atEnd = State.read(offset: Self.end(of: geometry) - withinRounding, row: .row(48), in: geometry)
+        let noRow = State.read(offset: 0, row: nil, in: geometry)
         #expect(atEnd == .end)
         #expect(noRow == nil)
     }

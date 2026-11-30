@@ -404,6 +404,10 @@ struct TranscriptTable: NSViewRepresentable {
         /// was at the live end and an instruction to be there is where somebody is. Written here
         /// and nowhere else: `goToEnd` and `releaseEnd` are the only two things that move it.
         fileprivate private(set) var holdsEnd = false
+        /// The reader's place as state, moving nothing yet: compared with the screen at every rest
+        /// so its disagreements are counted before any of them can reach it. See `comparePlace`.
+        private var place = TranscriptScrollState()
+        private var placeBudget = TranscriptClipMove.Budget()
         /// Whether the held end has been reached since it was asked for. A view that never got
         /// there cannot have left it: an end refused for a pane of no height must outlive the
         /// clip view moving as the pane is laid out.
@@ -682,6 +686,7 @@ struct TranscriptTable: NSViewRepresentable {
                 return
             }
 
+            readPlaceUnderHand()
             // Both read before anything moves under the reader. See `keepPlace`.
             // A disclosure click is navigation, even when the clicked row happens to be on the
             // last screen. Keep that row where it was instead of treating the new children as
@@ -1073,6 +1078,7 @@ struct TranscriptTable: NSViewRepresentable {
                 // what a rebuilt list comes to. See `owedHeights`.
                 let rows = IndexSet(owed.compactMap(rowOf))
                 guard !rows.isEmpty else { return }
+                readPlaceUnderHand()
                 let clicked = pendingResizeAnchor.flatMap { owed.contains($0.id) ? $0 : nil }
                 let wasAtEnd = clicked == nil && isFollowingAlong
                 // **The row being corrected is usually above the reader.** Scrolling up brings
@@ -1310,6 +1316,7 @@ struct TranscriptTable: NSViewRepresentable {
             pendingUnfolds.insert(entryID)
             pendingUnfoldAnchor = anchorEntry(entryID)
             aimingElsewhere()
+            keepClicked(pendingUnfoldAnchor)
         }
 
         /// Only a cell knows its height is about to change, so it reports through `drainOwedHeights`
@@ -1319,12 +1326,14 @@ struct TranscriptTable: NSViewRepresentable {
             guard pendingResizeAnchor?.id != entryID else { return }
             aimingElsewhere()
             pendingResizeAnchor = anchorEntry(entryID)
+            keepClicked(pendingResizeAnchor)
         }
 
         func willChangeFoldRows(_ entryID: TranscriptEntryID) {
             pendingFoldRows = true
             pendingFoldAnchor = anchorEntry(entryID)
             aimingElsewhere()
+            keepClicked(pendingFoldAnchor)
         }
 
         /// How long a fold takes, or nothing at all under Reduce Motion. Read from the row
@@ -1459,6 +1468,7 @@ struct TranscriptTable: NSViewRepresentable {
             // hold back the moment it is paused, which is the moment the reader grabbed the view,
             // and obeying that would be this file yanking somebody down as they scroll away.
             guard !isLiveScrolling else { return }
+            place.apply(.navigated(.end))
             pendingPlacement = nil
             endLanded = false
             pendingResizeAnchor = nil
@@ -1552,6 +1562,7 @@ struct TranscriptTable: NSViewRepresentable {
         func scroll(to entryID: TranscriptEntryID, anchor: UnitPoint) {
             // Somewhere that is not the end, so whatever asked to be at the end has been overruled.
             aimingElsewhere()
+            place.apply(.navigated(.aimed(landed(entryID).id, anchor: Double(anchor.y))))
             keepIfNoRoom { [weak self] in self?.scroll(to: entryID, anchor: anchor) }
             put(at: entryID, anchor: anchor)
             // **And once more on the next turn, for the same reason `goToEnd` says it twice.** A
@@ -1588,6 +1599,8 @@ struct TranscriptTable: NSViewRepresentable {
         /// twice for the same reason.
         func scroll(to entryID: TranscriptEntryID, delta: CGFloat) {
             aimingElsewhere()
+            let landed = landed(entryID)
+            place.apply(.navigated(.row(landed.id, delta: landed.isExact ? Double(delta) : 0)))
             keepIfNoRoom { [weak self] in self?.scroll(to: entryID, delta: delta) }
             put(at: entryID, delta: delta)
             reaimWork?.cancel()
@@ -1620,11 +1633,21 @@ struct TranscriptTable: NSViewRepresentable {
             return (row, false)
         }
 
+        /// The entry a navigation lands on, named rather than numbered so the place outlives the
+        /// rows being renumbered. Not exact when a row is drawn in its place.
+        private func landed(_ entryID: TranscriptEntryID) -> (id: TranscriptEntryID, isExact: Bool) {
+            guard let landing = landing(for: entryID), entries.indices.contains(landing.row) else {
+                return (entryID, true)
+            }
+            return (entries[landing.row].id, landing.isExact)
+        }
+
         func scroll(toY y: CGFloat) {
             aimingElsewhere()
             keepIfNoRoom { [weak self] in self?.scroll(toY: y) }
             guard let scrollView else { return }
             measureLanding(at: y)
+            place.apply(.navigated(rowPlace(at: y)))
             put(y, in: scrollView)
         }
 
@@ -1671,13 +1694,16 @@ struct TranscriptTable: NSViewRepresentable {
             let now = CACurrentMediaTime()
             let writers = clipWriters(viewportMoved: viewportMoved, at: now)
             lastMove = ClipMove(from: from, to: clip.origin.y, writers: writers, at: now)
+            let unexplained = TranscriptClipMove.isUnexplained(
+                from: Double(from), to: Double(clip.origin.y), writers: writers
+            )
+            followPlace(by: writers, unexplained: unexplained)
             let document = scrollView.documentView?.frame.height ?? 0
             let thrown = logJumpUp(from: from, clip: clip, document: document)
-            guard TranscriptClipMove.isUnexplained(from: Double(from), to: Double(clip.origin.y), writers: writers),
-                  let unsaid = moveBudget.spend(at: now) else { return }
+            guard unexplained, let unsaid = moveBudget.spend(at: now) else { return }
             let session = shownSession?.rawValue ?? "-"
             let state = "holding the end: \(holdsEnd), follower driving: \(isFollowerDriving), "
-                + "noting: \(isNotingHeights || isApplyingWarmHeights), held: \(holdView?.isHolding == true)"
+                + "held: \(holdView?.isHolding == true)"
             let event = TranscriptScrollEvidence.lastEvent()
             Log.transcript.notice("""
                 unexplained move in \(session, privacy: .public) from \(from, privacy: .public) to \
@@ -1694,6 +1720,8 @@ struct TranscriptTable: NSViewRepresentable {
             if isPutting { writers.insert(.table) }
             if scroll?.isFollowerPutting == true { writers.insert(.follower) }
             if (tableView as? TranscriptTableView)?.isResizingDocument == true { writers.insert(.documentResize) }
+            // The table being told heights moves rows under the clip view outside its frame change too.
+            if isNotingHeights || isApplyingWarmHeights { writers.insert(.documentResize) }
             if viewportMoved || scroll?.isResizingViewport == true { writers.insert(.viewportResize) }
             // Momentum goes on a moment after the last wheel event, as `watchForQuiet` allows.
             if isLiveScrolling || now - lastLiveScroll < Self.quietSeconds { writers.insert(.reader) }
@@ -1909,6 +1937,96 @@ struct TranscriptTable: NSViewRepresentable {
             )
         }
 
+        // MARK: The reader's place as state
+
+        private var placeGeometry: TranscriptScrollState.Geometry {
+            let shown = currentGeometry
+            return TranscriptScrollState.Geometry(
+                contentHeight: Double(shown.contentHeight),
+                viewportHeight: Double(shown.viewportHeight),
+                frame: { [weak self] id in self?.rowFrame(of: id) }
+            )
+        }
+
+        private func rowFrame(of entryID: TranscriptEntryID) -> TranscriptScrollState.RowFrame? {
+            guard let tableView, let row = rowOf(entryID) else { return nil }
+            let rect = tableView.rect(ofRow: row)
+            return TranscriptScrollState.RowFrame(top: Double(rect.minY), height: Double(rect.height))
+        }
+
+        /// The clip view read as a place, through the row every correction holds still. See
+        /// `centreAnchor`: kept by its top row, an inspector opened and closed moved the reader.
+        private func readPlace() -> TranscriptScrollState.Place? {
+            TranscriptScrollState.read(
+                offset: Double(currentGeometry.offset), row: centreAnchor()?.id, in: placeGeometry
+            )
+        }
+
+        /// A point named by the row drawn at it, so it still means the same text once the rows above
+        /// are measured. Needs the document only, so a pane with no height can be given one.
+        private func rowPlace(at y: CGFloat) -> TranscriptScrollState.Place {
+            guard let tableView else { return .end }
+            let row = tableView.row(at: NSPoint(x: 0, y: max(0, y)))
+            guard entries.indices.contains(row) else { return .end }
+            let rowTop = Double(tableView.rect(ofRow: row).minY)
+            return .row(entries[row].id, delta: TranscriptAnchor.delta(rowTop: rowTop, viewportTop: Double(y)))
+        }
+
+        /// A click inside a row keeps that row where it is while it changes height.
+        private func keepClicked(_ anchor: (id: TranscriptEntryID, delta: CGFloat)?) {
+            guard let anchor else { return }
+            place.apply(.navigated(.row(anchor.id, delta: Double(anchor.delta))))
+        }
+
+        /// Until gestures are claimed one by one, a move nobody claims is the reader's, which is what
+        /// the end let go by position in `clipMoved` assumes today.
+        private func followPlace(by writers: TranscriptClipMove.Writers, unexplained: Bool) {
+            if unexplained { PaneLayoutTiming.count("transcript.move.unclaimed") }
+            if writers.contains(.reader), !writers.isDisjoint(with: [.documentResize, .viewportResize]) {
+                PaneLayoutTiming.count("transcript.move.readerInResize")
+            }
+            let claimed: TranscriptClipMove.Writers = writers.isEmpty ? .reader : writers
+            guard TranscriptScrollState.isReaderMove(claimed), let read = readPlace() else { return }
+            place.apply(.clipMoved(to: read, by: claimed))
+        }
+
+        /// Under the hand the place is read again before anything moves, so a step of the hand that
+        /// came with another writer cannot be undone. Counted when that changes the place.
+        private func readPlaceUnderHand() {
+            guard isLiveScrolling, let read = readPlace() else { return }
+            if let gap = placeGap, gap > TranscriptClipMove.slack {
+                PaneLayoutTiming.count("transcript.place.missedReader")
+            }
+            place.apply(.clipMoved(to: read, by: .reader))
+        }
+
+        /// How far the screen is from where the place resolves to, or nil where it resolves to nothing.
+        private var placeGap: Double? {
+            guard let origin = place.origin(in: placeGeometry) else { return nil }
+            return abs(origin - Double(currentGeometry.offset))
+        }
+
+        /// At rest, whether the screen shows the place the state holds. A disagreement is the model or
+        /// today's placement being wrong, and the last move says which.
+        private func comparePlace() {
+            guard isPlaced, holdView?.isHolding != true, let gap = placeGap,
+                  gap > TranscriptClipMove.slack else { return }
+            PaneLayoutTiming.count("transcript.place.divergence")
+            guard let unsaid = placeBudget.spend(at: CACurrentMediaTime()) else { return }
+            let session = shownSession?.rawValue ?? "-"
+            let shown = currentGeometry
+            let held = String(describing: place.place)
+            let move = lastMove.map {
+                "\($0.from) to \($0.to) by \($0.writers) \(TranscriptScrollEvidence.age(of: $0.at))ms ago"
+            } ?? "none"
+            Log.transcript.notice("""
+                place disagrees in \(session, privacy: .public): shown at \(shown.offset, privacy: .public) of \
+                \(shown.contentHeight, privacy: .public)pt, \(gap, privacy: .public)pt from \
+                \(held, privacy: .public), last move \(move, privacy: .public), unsaid before: \
+                \(unsaid, privacy: .public)
+                """)
+        }
+
         // MARK: What the scroll view says
 
         @objc private func clipMoved() {
@@ -2087,6 +2205,7 @@ struct TranscriptTable: NSViewRepresentable {
                         coordinator: self
                     ))
                 }
+                comparePlace()
                 onSettled?()
                 warmAhead()
             }
@@ -2356,6 +2475,7 @@ struct TranscriptTable: NSViewRepresentable {
             forgetKeptPlace()
             pendingPlacement = nil
             isPlaced = false
+            place = TranscriptScrollState()
             revealIsOwed = false
             // Entry ids repeat across conversations, so a row asked of the one being left would
             // be found in this one.
