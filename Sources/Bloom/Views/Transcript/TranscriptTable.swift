@@ -90,26 +90,26 @@ final class TranscriptTableController {
     /// A single `setBoundsOrigin` is a movement, and a movement is short of the end the moment
     /// anything below it changes size, which in a transcript is constantly: heights are corrected
     /// after a row is drawn, the streaming tail grows between rows, and a window just moved to the
-    /// tail has not been laid out when the scroll is issued. So the instruction is held: every
-    /// place in the coordinator that can change where the end is re-asserts it, and `releaseEnd`
-    /// or the reader taking hold of the view lets it go. See `Coordinator.holdsEnd`.
+    /// tail has not been laid out when the scroll is issued. So the end is the reader's place, and
+    /// every change of geometry resolves it again until the reader or a navigation names another.
+    /// See `Coordinator.reconcile`.
     func goToEnd() { coordinator?.goToEnd() }
 
-    /// Lets go of the standing instruction above, without moving anything.
+    /// Makes the place wherever the view stands now, without moving anything.
     func releaseEnd(_ caller: String = #function) { coordinator?.releaseEnd(caller) }
 
-    /// Whether that instruction is standing now. Read by the pane when it writes down where the
-    /// reader was: an instruction to be at the end is where somebody is, even on the frames a
-    /// height correction has left the view a few points short of it.
+    /// Whether the reader's place is the end. Read by the pane when it writes down where the reader
+    /// was: the end is where somebody is, even on the frames a height correction has left the view
+    /// a few points short of it.
     var holdsEnd: Bool { coordinator?.holdsEnd ?? false }
 
-    /// **`TranscriptLiveEndFollower` is driving the clip view from here on, so nothing in the
-    /// table may touch it.**
+    /// **`TranscriptLiveEndFollower` is driving the clip view from here on**, and answers whether
+    /// the gap it is about to travel is its own: it is when the reader's place is the end.
     ///
     /// Both moving the view at the live end is the two of them fighting, one at 120Hz and one per
     /// height correction, and what reaches the screen is the instant pin with the travel invisible
-    /// underneath it. The follower is the only one that can make a movement the eye can read, so
-    /// it wins for as long as it is running.
+    /// underneath it. So the table leaves the end to the follower while it holds it: see
+    /// `TranscriptTable.followerHoldsEnd`.
     func followerTookOver() -> Bool { coordinator?.followerTookOver() ?? false }
 
     /// The follower's link has gone down, wherever it left the view. See
@@ -180,7 +180,6 @@ final class TranscriptTableController {
 /// an inner view at its edge in that axis and decides the predominant axis itself, so a wide table
 /// still scrolls sideways.
 final class TranscriptScrollView: NSScrollView {
-    var willResizeViewport: (() -> Void)?
     var didResizeViewport: (() -> Void)?
     var onUserWheel: (() -> Void)?
     /// The two writers of the clip view that are neither the table nor a reader, said while they
@@ -197,7 +196,6 @@ final class TranscriptScrollView: NSScrollView {
 
     override func setFrameSize(_ newSize: NSSize) {
         let changed = newSize != frame.size
-        if changed { willResizeViewport?() }
         let wasResizing = isResizingViewport
         isResizingViewport = true
         super.setFrameSize(newSize)
@@ -242,6 +240,9 @@ struct TranscriptTable: NSViewRepresentable {
     let onLiveScrollChange: @MainActor (Bool) -> Void
     /// Give smooth following ownership before the table changes the document's height.
     var onContentWillChange: (@MainActor () -> Void)?
+    /// Whether the follower is travelling to the end it owns, which the table then leaves to it. A
+    /// follower that has let the end go no longer holds it, and the table pins the end itself.
+    var followerHoldsEnd: (@MainActor () -> Bool)?
     /// Where a passage selected in these rows is quoted. See `TranscriptTableView.quoteSelection`.
     var quoteSelection: (@MainActor (String) -> Void)?
 
@@ -313,6 +314,7 @@ struct TranscriptTable: NSViewRepresentable {
         coordinator.onSettled = onSettled
         coordinator.onLiveScrollChange = onLiveScrollChange
         coordinator.onContentWillChange = onContentWillChange
+        coordinator.followerHoldsEnd = followerHoldsEnd
         coordinator.includesLiveEnd = includesLiveEnd
         (coordinator.tableView as? TranscriptTableView)?.quoteSelection = quoteSelection
         (coordinator.tableView as? TranscriptTableView)?.session = session
@@ -347,6 +349,7 @@ struct TranscriptTable: NSViewRepresentable {
         var onSettled: (@MainActor () -> Void)?
         var onLiveScrollChange: (@MainActor (Bool) -> Void)?
         var onContentWillChange: (@MainActor () -> Void)?
+        var followerHoldsEnd: (@MainActor () -> Bool)?
 
         weak var tableView: NSTableView?
         weak var scrollView: NSScrollView?
@@ -371,12 +374,13 @@ struct TranscriptTable: NSViewRepresentable {
         /// AppKit can move the clip view before its row-height cache has finished updating.
         private var isNotingHeights = false
         private var clipMoveIsScheduled = false
-        /// A reflow saying its placement a second time. See `rewidth`.
-        private var placeWork: Task<Void, Never>?
         /// The last layout of a resize, waiting for the width to be still. See `settleWidth`.
         private var resizeWork: Task<Void, Never>?
+        /// A `reconcile` a turn later, after a reflow, a viewport change, the end or a row asked
+        /// for: a table lays a height change out on the pass after it is told. Each only resolves
+        /// the place again, so none can replay a stale one.
+        private var placeWork: Task<Void, Never>?
         private var viewportWork: Task<Void, Never>?
-        private var viewportPlace: PlaceBeforeResize?
         private var endWork: Task<Void, Never>?
         private var reaimWork: Task<Void, Never>?
         /// Rows whose height turned out to be wrong once they were drawn, batched so a pass over
@@ -397,28 +401,15 @@ struct TranscriptTable: NSViewRepresentable {
         /// measurement, so the landing it places does not host the streaming tail again per delta.
         private var applyingDrawnHeights: Set<TranscriptEntryID> = []
 
-        /// **A standing instruction to be at the end of the conversation.** See
-        /// `TranscriptTableController.goToEnd`, which carries why a single scroll cannot mean it.
-        ///
-        /// Readable through the controller, because the pane has to write down whether the reader
-        /// was at the live end and an instruction to be there is where somebody is. Written here
-        /// and nowhere else: `goToEnd` and `releaseEnd` are the only two things that move it.
-        fileprivate private(set) var holdsEnd = false
-        /// The reader's place as state, moving nothing yet: compared with the screen at every rest
-        /// so its disagreements are counted before any of them can reach it. See `comparePlace`.
-        private var place = TranscriptScrollState()
+        /// **The reader's place, held as state and never read back from the clip view** except
+        /// after the reader moved it. `reconcile` is the one thing that writes it to the screen.
+        /// See `TranscriptScrollState`, and `TranscriptTableController.goToEnd` for why the end is
+        /// a place rather than a movement.
+        private var place = TranscriptScrollState(place: nil)
         private var placeBudget = TranscriptClipMove.Budget()
-        /// Whether the held end has been reached since it was asked for. A view that never got
-        /// there cannot have left it: an end refused for a pane of no height must outlive the
-        /// clip view moving as the pane is laid out.
-        private var endLanded = false
-        /// A row or a point asked of a pane with no height yet, made once it has one. Refused twice
-        /// and then forgotten, it left a returning reader at the top: in the lab, coming back to
-        /// the middle of `longue` revealed it at nought with its remembered row never applied.
-        private var pendingPlacement: (() -> Void)?
-        /// Whether this conversation has been put somewhere or scrolled since the pane was pointed
-        /// at it. Until then the clip view stands at the top row, which is nobody's place.
-        private var isPlaced = false
+        /// A navigation made while the pane had no height, so its screen was never measured. In the
+        /// lab, coming back to the middle of `longue` without this revealed it at nought.
+        private var landingIsOwed = false
         /// A reveal asked of a pane with no height, made once it has one. See `arrived`.
         private var revealIsOwed = false
         /// Where the clip view stood at its last bounds change. See `logJumpUp`.
@@ -436,8 +427,6 @@ struct TranscriptTable: NSViewRepresentable {
         private var moveBudget = TranscriptClipMove.Budget()
         /// Whether this bounds change has already logged its stack, so a line is not given two.
         private var saidStackForMove = false
-        /// Whether `clipMoved` is running a turn after its notification. See `isNotingHeights`.
-        private var isReplayingClipMove = false
         /// Past this many rows a height note says only how many, not how far they moved.
         private static let measuredNoteRows = 4
 
@@ -462,13 +451,8 @@ struct TranscriptTable: NSViewRepresentable {
         }
         private static let jumpStackDepth = 40
         private static let jumpChunkBytes = 800
-        /// A pane reflow that began at the end is not a user scroll. AppKit can deliver the
-        /// bounds changes caused by its row-height corrections after `noteHeightOfRows` returns,
-        /// so `isPutting` alone cannot distinguish them from a wheel event. Keep that distinction
-        /// until the resized table has been quiet and has reached its new end once.
-        private var isSettlingResizeAtEnd = false
-        /// Whether this file is the thing moving the clip view right now, so that the escape below
-        /// does not read the transcript's own arrival at the end as the reader scrolling away.
+        /// Whether this file is the thing moving the clip view right now, so that its own write is
+        /// never read back as the reader moving.
         private var isPutting = false
         /// Whether the reader has hold of the view. `NSScrollView`'s own answer, not a guess.
         private var isLiveScrolling = false
@@ -481,24 +465,9 @@ struct TranscriptTable: NSViewRepresentable {
         /// Rows whose next height change is a fold the reader just clicked, and may therefore be
         /// animated. Consumed by the pass that applies it. See `willUnfold`.
         private var pendingUnfolds: Set<TranscriptEntryID> = []
-        /// The clicked row's position before its own height changes. An opened command can be
-        /// taller than the viewport, so following the live end would skip straight to its tail.
-        private var pendingUnfoldAnchor: (id: TranscriptEntryID, delta: CGFloat)?
         /// The next row-list change came from a disclosure click rather than from live activity.
         /// Only that change gets the brief cross-fade requested for opening and closing a group.
         private var pendingFoldRows = false
-        /// The disclosure row where the reader clicked, held at the same point in the viewport
-        /// while its children enter or leave below it.
-        private var pendingFoldAnchor: (id: TranscriptEntryID, delta: CGFloat)?
-        /// The clicked row, held still while its own content changes height. See `willResize`.
-        private var pendingResizeAnchor: (id: TranscriptEntryID, delta: CGFloat)?
-
-        /// Where the reader was just before the pane changed size, read before AppKit moves the
-        /// clip view. See `viewportWillResize`, which carries why afterwards is too late.
-        private struct PlaceBeforeResize {
-            var wasAtEnd: Bool
-            var anchor: (id: TranscriptEntryID, delta: CGFloat)?
-        }
 
         /// The conversation this pane is currently drawing. A change of it is an arrival, and an
         /// arrival is not drawn until it is ready. See `showing(session:in:)`.
@@ -544,7 +513,6 @@ struct TranscriptTable: NSViewRepresentable {
             scrollView = scroll
             (table as? TranscriptTableView)?.didChangeWidth = { [weak self] in self?.widthChanged() }
             if let scroll = scroll as? TranscriptScrollView {
-                scroll.willResizeViewport = { [weak self] in self?.viewportWillResize() }
                 scroll.didResizeViewport = { [weak self] in self?.viewportDidResize() }
                 scroll.onUserWheel = { [weak self] in self?.wheelScrolled() }
             }
@@ -602,13 +570,9 @@ struct TranscriptTable: NSViewRepresentable {
             // rebuilt an `NSHostingView` for every row in the window. What a link does when it is
             // pressed cannot change how tall a paragraph is. See `wraps(differentlyFrom:)`.
             let previous = rowEnvironment
-            // Capture against the old document. Reloading after cold estimates replaced every
-            // height clamped Response 5 to Response 12 before its anchor could be restored.
-            // Settings hold the top row: the centre can cross into the next response when a
-            // wider measure shortens the first, shifting the original row on the way back.
+            // The rows on screen before a measure setting moves, so the ones the reader was looking
+            // at are measured at the new one first.
             let measureSettingMoved = heights.measure.map { $0.chatMeasures != environment.chatMeasures } ?? false
-            let settingPlace = measureSettingMoved
-                ? PlaceBeforeResize(wasAtEnd: isFollowingAlong, anchor: anchorEntry()) : nil
             let settingRows = measureSettingMoved ? visibleRows : (0..<0)
             rowEnvironment = environment
             let environmentMoved = previous != nil && previous != environment
@@ -640,13 +604,9 @@ struct TranscriptTable: NSViewRepresentable {
             let change = TranscriptEntryChange.between(ids, newIDs)
             if change.movesRows || remeasured || environmentMoved { warmWork?.cancel() }
             let changesFoldRows = pendingFoldRows && change.movesRows
-            let foldAnchor = changesFoldRows ? pendingFoldAnchor : nil
             let fadesFoldRows = changesFoldRows
                 && rowEnvironment?.reduceMotion != true
-            if change.movesRows {
-                pendingFoldRows = false
-                pendingFoldAnchor = nil
-            }
+            if change.movesRows { pendingFoldRows = false }
 
             // What has changed about the entries the two lists share, in the NEW list's indices,
             // and which of those are a fold the reader just clicked.
@@ -677,9 +637,7 @@ struct TranscriptTable: NSViewRepresentable {
             // An in-place edit can change a row the idle pass has already walked past. Its next
             // settle starts a fresh pass at the visible row and sees the new content key.
             if !changed.isEmpty { warmWork?.cancel() }
-            let unfoldAnchor = !unfolding.isEmpty ? pendingUnfoldAnchor : nil
             pendingUnfolds.removeAll()
-            pendingUnfoldAnchor = nil
 
             if change == .same, changed.isEmpty, !remeasured, !environmentMoved {
                 // Nothing at all has moved. Not even a geometry report is owed.
@@ -687,17 +645,12 @@ struct TranscriptTable: NSViewRepresentable {
             }
 
             readPlaceUnderHand()
-            // Both read before anything moves under the reader. See `keepPlace`.
-            // A disclosure click is navigation, even when the clicked row happens to be on the
-            // last screen. Keep that row where it was instead of treating the new children as
-            // live transcript activity and following them to the end.
-            let wasAtEnd = changesFoldRows || !unfolding.isEmpty
-                ? false : (settingPlace?.wasAtEnd ?? isFollowingAlong)
-            let anchor = foldAnchor ?? unfoldAnchor ?? settingPlace?.anchor
-                ?? (change.movesRows || remeasured ? centreAnchor() : nil)
+            // A disclosure click has already made the clicked row the place, even on the last
+            // screen, so its children are not followed to the end. See `keepClicked`.
+            let followsEnd = holdsEnd
 
             if !changesFoldRows, !remeasured, !environmentMoved, holdView?.isHolding != true,
-               wasAtEnd || isFollowerDriving {
+               followsEnd || isFollowerDriving {
                 onContentWillChange?()
             }
 
@@ -727,7 +680,7 @@ struct TranscriptTable: NSViewRepresentable {
             if change.movesRows { lastRowChange = RowChange(change: change, at: CACurrentMediaTime()) }
             // New live rows must enter at their measured height. An estimate followed by a
             // correction gave the scroll animation two different destinations during one send.
-            if wasAtEnd || isFollowerDriving, case .rows(.grew(let head, let tail)) = plan {
+            if followsEnd || isFollowerDriving, case .rows(.grew(let head, let tail)) = plan {
                 let inserted = IndexSet(integersIn: head).union(IndexSet(integersIn: tail))
                 measureExactly(inserted.intersection(IndexSet(integersIn: max(0, entries.count - 32)..<entries.count)))
             }
@@ -791,17 +744,14 @@ struct TranscriptTable: NSViewRepresentable {
                 noteHeights(unfolding, over: unfoldSeconds)
             }
 
-            if measureSettingMoved, wasAtEnd, !isFollowerDriving, !isLiveScrolling {
-                holdsEnd = true
-            }
-            keepPlace(wasAtEnd: wasAtEnd, anchor: anchor)
+            reconcile()
             if measureSettingMoved {
                 placeWork?.cancel()
                 placeWork = Task { @MainActor [weak self] in
                     await Task.yield()
                     guard !Task.isCancelled, let self, !isLiveScrolling else { return }
                     placeWork = nil
-                    keepPlace(wasAtEnd: wasAtEnd, anchor: anchor)
+                    reconcile()
                     reportGeometry()
                     scheduleSettle()
                 }
@@ -1079,21 +1029,14 @@ struct TranscriptTable: NSViewRepresentable {
                 let rows = IndexSet(owed.compactMap(rowOf))
                 guard !rows.isEmpty else { return }
                 readPlaceUnderHand()
-                let clicked = pendingResizeAnchor.flatMap { owed.contains($0.id) ? $0 : nil }
-                let wasAtEnd = clicked == nil && isFollowingAlong
-                // **The row being corrected is usually above the reader.** Scrolling up brings
-                // rows in at the top, each reports a height that differs from what it was measured
-                // at, and every correction moves everything below it. Without the anchor the text
-                // slides under the eye on the way up.
-                let anchor = clicked ?? centreAnchor()
-                if wasAtEnd || isFollowerDriving { onContentWillChange?() }
+                if holdsEnd || isFollowerDriving { onContentWillChange?() }
                 noteHeights(rows)
-                // **The correction is also what leaves a reader short of the end**, and it is the
-                // second half of "the pill does not go all the way down": a scroll that was right
-                // when it was issued is short the moment a row below the fold turns out taller
-                // than it was measured at.
+                // **The row being corrected is usually above the reader**, and every correction
+                // moves everything below it: without the place the text slides under the eye on the
+                // way up. It is also what leaves a reader short of the end, the second half of "the
+                // pill does not go all the way down".
                 applyingDrawnHeights = owed
-                keepPlace(wasAtEnd: wasAtEnd, anchor: anchor)
+                reconcile()
                 applyingDrawnHeights = []
                 reportGeometry()
                 // A turn later, because a table lays a height change out on the pass after it is
@@ -1197,8 +1140,6 @@ struct TranscriptTable: NSViewRepresentable {
         private func repairTheScreen() {
             let rows = IndexSet(visibleRows.filter { entries.indices.contains($0) })
             guard !rows.isEmpty else { return }
-            let wasAtEnd = isFollowingAlong
-            let anchor = centreAnchor()
             // **Measured before it is told, because re-telling a guess tells the table the guess
             // again.** This used to hand the table whatever `assumed` said, which for a row nobody
             // has measured is the running mean, so a screenful of guesses was reported by the
@@ -1206,7 +1147,7 @@ struct TranscriptTable: NSViewRepresentable {
             // knows, so on a screen that is already right this costs one lookup a row.
             measureExactly(rows)
             noteHeights(rows)
-            keepPlace(wasAtEnd: wasAtEnd, anchor: anchor)
+            reconcile()
             reportGeometry()
         }
 
@@ -1314,26 +1255,19 @@ struct TranscriptTable: NSViewRepresentable {
         /// the next pass has to expire rather than animate whatever height change comes next.
         func willUnfold(_ entryID: TranscriptEntryID) {
             pendingUnfolds.insert(entryID)
-            pendingUnfoldAnchor = anchorEntry(entryID)
-            aimingElsewhere()
-            keepClicked(pendingUnfoldAnchor)
+            keepClicked(entryID)
         }
 
-        /// Only a cell knows its height is about to change, so it reports through `drainOwedHeights`
-        /// and not through `update`, where the two fold anchors are consumed. Kept until the reader
-        /// scrolls: a preview settles over several passes, and one dip near the end clamps the clip.
+        /// The clicked row stays the place until the reader scrolls: a preview settles over several
+        /// passes, each saying this again, and one dip near the end clamps the clip.
         func willResize(_ entryID: TranscriptEntryID) {
-            guard pendingResizeAnchor?.id != entryID else { return }
-            aimingElsewhere()
-            pendingResizeAnchor = anchorEntry(entryID)
-            keepClicked(pendingResizeAnchor)
+            if case .row(let held, _)? = place.place, held == entryID { return }
+            keepClicked(entryID)
         }
 
         func willChangeFoldRows(_ entryID: TranscriptEntryID) {
             pendingFoldRows = true
-            pendingFoldAnchor = anchorEntry(entryID)
-            aimingElsewhere()
-            keepClicked(pendingFoldAnchor)
+            keepClicked(entryID)
         }
 
         /// How long a fold takes, or nothing at all under Reduce Motion. Read from the row
@@ -1344,57 +1278,32 @@ struct TranscriptTable: NSViewRepresentable {
             return TranscriptMotion.disclosure(reduceMotion: rowEnvironment.reduceMotion) ?? 0
         }
 
-        // MARK: Keeping the reader's place
+        // MARK: Writing the reader's place
 
-        /// **Where the reader goes after something under them has moved.** One answer, because
-        /// there were three of these and the resize one silently left `wasAtEnd` out: a reader
-        /// sitting at the live end without having asked for it was anchored to their top row by a
-        /// divider drag, while the comment beside it argued that a resize moves the end as much as
-        /// it moves anything. It does, so it gets the same answer as a row landing.
-        ///
-        /// The rule is `TranscriptAnchor.place`, in the core, because it had drifted once already
-        /// and a decision taken in a view is a decision nothing can test. `wasAtEnd` is read
-        /// before the move rather than here. Anything that is not the end keeps the ROW that was
-        /// at the top of the pane, which is the thing a point offset cannot do and the whole
-        /// reason for the table.
-        private func keepPlace(
-            wasAtEnd: Bool, anchor: (id: TranscriptEntryID, delta: CGFloat)?
-        ) {
+        /// **The one writer of the clip view from the table.** Resolves the place against the
+        /// geometry as it is now and writes it where the view differs, so calling it again is never
+        /// a replay. Three writers and a dozen deferred re-reads each rewrote a place read at the
+        /// wrong moment, and the last to run won. Anything that is not the end keeps the ROW, which
+        /// a point offset cannot do and which is the whole reason for the table.
+        private func reconcile() {
             let started = PaneLayoutTiming.isEnabled ? CACurrentMediaTime() : 0
             defer {
                 if PaneLayoutTiming.isEnabled {
-                    PaneLayoutTiming.record("transcript.keepPlace", CACurrentMediaTime() - started)
+                    PaneLayoutTiming.record("transcript.reconcile", CACurrentMediaTime() - started)
                 }
             }
-            switch TranscriptAnchor.place(
-                holdsEnd: holdsEnd,
-                wasAtEnd: wasAtEnd,
-                followerDriving: isFollowerDriving,
-                hasAnchor: anchor != nil,
-                underHand: isLiveScrolling
-            ) {
-            case .end:
-                putEnd()
-            case .anchor:
-                if let anchor { restore(anchor) }
-            case .stay:
-                break
-            }
+            let writable = place.isWritable(
+                underHand: isLiveScrolling, followerHoldsEnd: followerHoldsEnd?() ?? false
+            )
+            guard writable, let scrollView else { return }
+            if holdsEnd { return putEnd() }
+            guard let origin = place.origin(in: placeGeometry) else { return }
+            put(CGFloat(origin), in: scrollView)
         }
 
-        /// Only a reader at the actual end follows new content. Even a small scroll upwards is a
-        /// reading position to preserve when a message is sent or another row arrives.
-        private var isFollowingAlong: Bool {
-            includesLiveEnd && currentGeometry.isAtEnd
-        }
-
-        /// Whether the clip view is where a reader was put or went. A pane with no height, or one
-        /// still owed its placement, reads as its top row: replayed after the first layout, that
-        /// threw a conversation opened at its end back to the top.
-        private var hasPlace: Bool {
-            isPlaced && pendingPlacement == nil && (!holdsEnd || endLanded)
-                && TranscriptAnchor.canPlace(viewportHeight: Double(currentGeometry.viewportHeight))
-        }
+        /// Whether the reader's place is the end. Readable through the controller, because the pane
+        /// writes down whether the reader was at the live end.
+        fileprivate var holdsEnd: Bool { place.place == .end }
 
         // MARK: Scrolling
 
@@ -1468,27 +1377,8 @@ struct TranscriptTable: NSViewRepresentable {
             // hold back the moment it is paused, which is the moment the reader grabbed the view,
             // and obeying that would be this file yanking somebody down as they scroll away.
             guard !isLiveScrolling else { return }
-            place.apply(.navigated(.end))
-            pendingPlacement = nil
-            endLanded = false
-            pendingResizeAnchor = nil
-            // A place read before a resize, replayed a turn later, threw a conversation opened at
-            // its end back to the top row. The resize pass still runs, and restores the end only.
-            if viewportPlace != nil { viewportPlace = PlaceBeforeResize(wasAtEnd: true, anchor: nil) }
-            placeWork?.cancel()
-            placeWork = nil
-            // An earlier `scroll(to:)` says itself again a turn later, which took a conversation
-            // just sent to its end back up to the row asked for first.
-            reaimWork?.cancel()
-            reaimWork = nil
-            putEnd()
-            // **A movement rather than an instruction while the follower is running**, because
-            // keeping the view at the end during a turn is precisely the follower's job and it is
-            // the only one of the two that can make the last of that travel something the eye can
-            // read. It hands back through `onStop`, and whoever asked to be at the end gets the
-            // standing instruction then.
-            guard !isFollowerDriving else { return }
-            holdsEnd = true
+            // While the follower travels to the end, the end is its to draw: see `reconcile`.
+            navigate(to: .end)
             // **And once more on the next turn**, because the content this one is aimed at may
             // not have been laid out yet: a window just moved to the tail, a bubble drawn on the
             // frame Return was pressed, a row inserted in the same update. Each changes where the
@@ -1496,34 +1386,31 @@ struct TranscriptTable: NSViewRepresentable {
             endWork?.cancel()
             endWork = Task { @MainActor [weak self] in
                 await Task.yield()
-                guard !Task.isCancelled, let self, holdsEnd else { return }
-                putEnd()
+                guard !Task.isCancelled, let self else { return }
+                reconcile()
             }
         }
 
+        /// The place becomes wherever the view stands, which is the end again if it is there.
         func releaseEnd(_ caller: String = #function) {
-            if holdsEnd {
-                let session = shownSession?.rawValue ?? "-"
-                Log.transcript.notice("end released in \(session, privacy: .public) by \(caller, privacy: .public)")
-            }
-            holdsEnd = false
-            isSettlingResizeAtEnd = false
-            endWork?.cancel()
-            endWork = nil
+            guard holdsEnd, let standing = readPlace(), standing != .end else { return }
+            place.apply(.navigated(standing))
+            let session = shownSession?.rawValue ?? "-"
+            Log.transcript.notice("end released in \(session, privacy: .public) by \(caller, privacy: .public)")
         }
 
+        /// The gap is the follower's when the reader's place is the end, however far a response has
+        /// already carried the end below the view.
         func followerTookOver() -> Bool {
-            // Read before releasing the standing instruction. A response can add more than the
-            // near-end threshold in one pass, but a view the table was holding at the end still
-            // belongs to the follower rather than to a reader who moved away.
-            let ownedEnd = holdsEnd || isFollowingAlong
             isFollowerDriving = true
-            releaseEnd()
-            return ownedEnd
+            return holdsEnd
         }
 
+        /// The follower has put the view down, wherever it left it, so the place is written again:
+        /// the end, when the follower let it go without the reader having moved.
         func followerHandedBack() {
             isFollowerDriving = false
+            reconcile()
         }
 
         private func putEnd() {
@@ -1556,73 +1443,55 @@ struct TranscriptTable: NSViewRepresentable {
             // The only number that means the end. A row being *visible* is not it: the last row of
             // a transcript is often taller than the pane. See `NSScrollView.endOffset`.
             put(scrollView.endOffset, in: scrollView)
-            if TranscriptAnchor.canPlace(viewportHeight: viewport) { endLanded = true }
         }
 
         func scroll(to entryID: TranscriptEntryID, anchor: UnitPoint) {
             // Somewhere that is not the end, so whatever asked to be at the end has been overruled.
             aimingElsewhere()
-            place.apply(.navigated(.aimed(landed(entryID).id, anchor: Double(anchor.y))))
-            keepIfNoRoom { [weak self] in self?.scroll(to: entryID, anchor: anchor) }
-            put(at: entryID, anchor: anchor)
+            navigate(to: .aimed(landed(entryID).id, anchor: Double(anchor.y)))
             // **And once more on the next turn, for the same reason `goToEnd` says it twice.** A
             // row is scrolled to at the height the table currently believes it is. Unfolding 1,381
             // lines of setup log and asking for the end of it lands at the height the folded row
             // was measured at, thousands of points short; the correction arrives one turn later.
-            reaimWork?.cancel()
-            reaimWork = Task { @MainActor [weak self] in
-                await Task.yield()
-                guard !Task.isCancelled, let self else { return }
-                reaimWork = nil
-                put(at: entryID, anchor: anchor)
-            }
-        }
-
-        private func put(at entryID: TranscriptEntryID, anchor: UnitPoint) {
-            guard let tableView, let scrollView, let row = landing(for: entryID)?.row else { return }
-            func target() -> CGFloat {
-                let rect = tableView.rect(ofRow: row)
-                return TranscriptAnchor.offset(
-                    rowTop: rect.minY,
-                    rowHeight: rect.height,
-                    viewportHeight: scrollView.contentView.bounds.height,
-                    anchor: anchor.y
-                )
-            }
-            // Aimed at where the estimates say the row is, measured there, and then aimed again at
-            // where it turned out to be: measuring the screen is what moves it.
-            measureLanding(at: target())
-            put(target(), in: scrollView)
+            reaimLater()
         }
 
         /// The same as above, aimed by a delta rather than by a `UnitPoint`, and it says itself
-        /// twice for the same reason.
+        /// twice for the same reason. The delta was measured into the row asked for, not into what
+        /// stands in for it.
         func scroll(to entryID: TranscriptEntryID, delta: CGFloat) {
             aimingElsewhere()
             let landed = landed(entryID)
-            place.apply(.navigated(.row(landed.id, delta: landed.isExact ? Double(delta) : 0)))
-            keepIfNoRoom { [weak self] in self?.scroll(to: entryID, delta: delta) }
-            put(at: entryID, delta: delta)
+            navigate(to: .row(landed.id, delta: landed.isExact ? Double(delta) : 0))
+            reaimLater()
+        }
+
+        private func reaimLater() {
             reaimWork?.cancel()
             reaimWork = Task { @MainActor [weak self] in
                 await Task.yield()
                 guard !Task.isCancelled, let self else { return }
                 reaimWork = nil
-                put(at: entryID, delta: delta)
+                reconcile()
             }
         }
 
-        private func put(at entryID: TranscriptEntryID, delta: CGFloat) {
-            guard let tableView, let scrollView, let landing = landing(for: entryID) else { return }
-            // The delta was measured into the row asked for, not into what stands in for it.
-            let delta = landing.isExact ? delta : 0
-            func target() -> CGFloat {
-                CGFloat(TranscriptAnchor.offset(
-                    rowTop: tableView.rect(ofRow: landing.row).minY, delta: delta
-                ))
+        /// A navigation: the place is named, the screen it shows is measured, and the view put there.
+        private func navigate(to newPlace: TranscriptScrollState.Place) {
+            place.apply(.navigated(newPlace))
+            land()
+        }
+
+        /// Measured before it is shown, because measuring the screen is what moves it, and owed
+        /// until the pane has a height. The end measures its own landing: see `putEnd`.
+        private func land() {
+            guard TranscriptAnchor.canPlace(viewportHeight: Double(currentGeometry.viewportHeight)) else {
+                landingIsOwed = true
+                return
             }
-            measureLanding(at: target())
-            put(target(), in: scrollView)
+            landingIsOwed = false
+            if !holdsEnd, let origin = place.origin(in: placeGeometry) { measureLanding(at: CGFloat(origin)) }
+            reconcile()
         }
 
         /// The entry asked for, or what is drawn in its place. See `TranscriptLanding`.
@@ -1642,13 +1511,11 @@ struct TranscriptTable: NSViewRepresentable {
             return (entries[landing.row].id, landing.isExact)
         }
 
+        /// A point, named by the row measured there.
         func scroll(toY y: CGFloat) {
             aimingElsewhere()
-            keepIfNoRoom { [weak self] in self?.scroll(toY: y) }
-            guard let scrollView else { return }
             measureLanding(at: y)
-            place.apply(.navigated(rowPlace(at: y)))
-            put(y, in: scrollView)
+            navigate(to: rowPlace(at: y))
         }
 
         /// A jump up of more than a screen with no live scroll behind it, logged with the stack that
@@ -1730,7 +1597,7 @@ struct TranscriptTable: NSViewRepresentable {
 
         /// What had just changed under an end let go by position, in the words of one log line.
         private func releaseEvidence() -> String {
-            var parts = ["replayed: \(isReplayingClipMove)"]
+            var parts: [String] = []
             if let move = lastMove {
                 parts.append(
                     "moved \(move.from) to \(move.to) by \(move.writers) \(TranscriptScrollEvidence.age(of: move.at))ms ago"
@@ -1781,38 +1648,17 @@ struct TranscriptTable: NSViewRepresentable {
             return chunks
         }
 
-        /// See `pendingPlacement`.
-        private func keepIfNoRoom(_ again: @escaping () -> Void) {
-            let viewport = Double(scrollView?.contentView.bounds.height ?? 0)
-            pendingPlacement = TranscriptAnchor.canPlace(viewportHeight: viewport) ? nil : again
-        }
-
-        private func applyPendingPlacement() {
-            guard let pending = pendingPlacement, !isPutting,
-                  TranscriptAnchor.canPlace(viewportHeight: Double(scrollView?.contentView.bounds.height ?? 0))
-            else { return }
-            pendingPlacement = nil
-            pending()
-        }
-
-        /// Somebody is taking the view somewhere that is not the end, so every standing claim on
-        /// it comes down first.
+        /// Somebody is taking the view somewhere that is not the end, so the follower's claim on it
+        /// comes down and the place is where the view stands until they name another.
         private func aimingElsewhere() {
-            pendingPlacement = nil
-            pendingResizeAnchor = nil
-            forgetKeptPlace()
             isFollowerDriving = false
             releaseEnd()
         }
 
-        /// A place read before a resize, replayed a turn later, undoes any move made since.
-        private func forgetKeptPlace() {
-            viewportWork?.cancel()
-            viewportWork = nil
-            viewportPlace = nil
-            placeWork?.cancel()
-            placeWork = nil
-        }
+        /// Whether a write would move anything at all, not whether the view is at the end: a point
+        /// of slack, which is what `TranscriptAnchor.isAtEnd` allows for a clip view's rounding,
+        /// would refuse a real correction.
+        private static let unmoved: CGFloat = 0.01
 
         private func put(_ y: CGFloat, in scrollView: NSScrollView) {
             let clip = scrollView.contentView
@@ -1827,21 +1673,15 @@ struct TranscriptTable: NSViewRepresentable {
             guard TranscriptAnchor.canPlace(viewportHeight: Double(clip.bounds.height)) else {
                 return
             }
-            isPlaced = true
             lastPutAsked = y
             let target = TranscriptAnchor.clamped(
                 y,
                 contentHeight: Double(scrollView.documentView?.frame.height ?? 0),
                 viewportHeight: clip.bounds.height
             )
-            // Its own tolerance, and a small one on purpose: this asks whether the write would
-            // move anything at all, not whether the view is at the end. A point of slack here,
-            // which is what `TranscriptAnchor.isAtEnd` allows for a clip view's rounding, would
-            // refuse a real correction.
-            guard abs(clip.bounds.origin.y - target) > 0.01 else { return }
+            guard abs(clip.bounds.origin.y - target) > Self.unmoved else { return }
             TranscriptHoldCensus.placed()
-            // So that the escape in `clipMoved` does not read this file's own arrival at the end
-            // as the reader scrolling away from it.
+            // So that this write is never read back as the reader moving. See `clipWriters`.
             isPutting = true
             clip.setBoundsOrigin(NSPoint(x: clip.bounds.origin.x, y: target))
             scrollView.reflectScrolledClipView(clip)
@@ -1927,16 +1767,6 @@ struct TranscriptTable: NSViewRepresentable {
             )
         }
 
-        private func restore(_ anchor: (id: TranscriptEntryID, delta: CGFloat)) {
-            guard let tableView, let scrollView, let row = index[anchor.id] else { return }
-            put(
-                TranscriptAnchor.offset(
-                    rowTop: tableView.rect(ofRow: row).minY, delta: anchor.delta
-                ),
-                in: scrollView
-            )
-        }
-
         // MARK: The reader's place as state
 
         private var placeGeometry: TranscriptScrollState.Geometry {
@@ -1958,7 +1788,8 @@ struct TranscriptTable: NSViewRepresentable {
         /// `centreAnchor`: kept by its top row, an inspector opened and closed moved the reader.
         private func readPlace() -> TranscriptScrollState.Place? {
             TranscriptScrollState.read(
-                offset: Double(currentGeometry.offset), row: centreAnchor()?.id, in: placeGeometry
+                offset: Double(currentGeometry.offset), row: centreAnchor()?.id, in: placeGeometry,
+                endIsLive: includesLiveEnd
             )
         }
 
@@ -1972,14 +1803,18 @@ struct TranscriptTable: NSViewRepresentable {
             return .row(entries[row].id, delta: TranscriptAnchor.delta(rowTop: rowTop, viewportTop: Double(y)))
         }
 
-        /// A click inside a row keeps that row where it is while it changes height.
-        private func keepClicked(_ anchor: (id: TranscriptEntryID, delta: CGFloat)?) {
-            guard let anchor else { return }
-            place.apply(.navigated(.row(anchor.id, delta: Double(anchor.delta))))
+        /// A click inside a row is a navigation to that row where it stands, even on the last
+        /// screen: an opened command can be taller than the viewport, and following the end would
+        /// skip straight to its tail.
+        private func keepClicked(_ entryID: TranscriptEntryID) {
+            let clicked = anchorEntry(entryID)
+            aimingElsewhere()
+            guard let clicked else { return }
+            place.apply(.navigated(.row(clicked.id, delta: Double(clicked.delta))))
         }
 
-        /// Until gestures are claimed one by one, a move nobody claims is the reader's, which is what
-        /// the end let go by position in `clipMoved` assumes today.
+        /// Until gestures are claimed one by one, a move nobody claims is the reader's: a key pages
+        /// with no live scroll, and a reader on it must still be able to scroll up and stay there.
         private func followPlace(by writers: TranscriptClipMove.Writers, unexplained: Bool) {
             if unexplained { PaneLayoutTiming.count("transcript.move.unclaimed") }
             if writers.contains(.reader), !writers.isDisjoint(with: [.documentResize, .viewportResize]) {
@@ -1987,7 +1822,22 @@ struct TranscriptTable: NSViewRepresentable {
             }
             let claimed: TranscriptClipMove.Writers = writers.isEmpty ? .reader : writers
             guard TranscriptScrollState.isReaderMove(claimed), let read = readPlace() else { return }
+            let leavesEnd = holdsEnd && read != .end
             place.apply(.clipMoved(to: read, by: claimed))
+            if leavesEnd, writers.isEmpty { sayEndReleasedByPosition() }
+        }
+
+        /// The line family B was found by: an end taken away by a move nobody claimed.
+        private func sayEndReleasedByPosition() {
+            let shown = currentGeometry
+            let session = shownSession?.rawValue ?? "-"
+            let evidence = releaseEvidence()
+            Log.transcript.notice("""
+                end released in \(session, privacy: .public): moved to \(shown.offset, privacy: .public) of \
+                \(shown.contentHeight, privacy: .public)pt, viewport \(shown.viewportHeight, privacy: .public)pt; \
+                \(evidence, privacy: .public)
+                """)
+            sayStack(as: "release stack")
         }
 
         /// Under the hand the place is read again before anything moves, so a step of the hand that
@@ -2006,10 +1856,20 @@ struct TranscriptTable: NSViewRepresentable {
             return abs(origin - Double(currentGeometry.offset))
         }
 
-        /// At rest, whether the screen shows the place the state holds. A disagreement is the model or
-        /// today's placement being wrong, and the last move says which.
+        /// At rest the screen shows the place, and is put back if it does not: after a reflow that
+        /// began at the end, the cells it redrew report their heights a turn or two later.
+        private func settlePlace() {
+            comparePlace()
+            guard let gap = placeGap, gap > Self.unmoved else { return }
+            reconcile()
+            reportGeometry()
+        }
+
+        /// At rest, whether the screen shows the place: the invariant `reconcile` keeps. A
+        /// disagreement is the hand, the follower or a writer nobody claims, and the last move says
+        /// which.
         private func comparePlace() {
-            guard isPlaced, holdView?.isHolding != true, let gap = placeGap,
+            guard holdView?.isHolding != true, let gap = placeGap,
                   gap > TranscriptClipMove.slack else { return }
             PaneLayoutTiming.count("transcript.place.divergence")
             guard let unsaid = placeBudget.spend(at: CACurrentMediaTime()) else { return }
@@ -2044,34 +1904,9 @@ struct TranscriptTable: NSViewRepresentable {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     clipMoveIsScheduled = false
-                    isReplayingClipMove = true
                     clipMoved()
-                    isReplayingClipMove = false
                 }
                 return
-            }
-            applyPendingPlacement()
-            // **However the view got away from the end, the standing instruction goes with it.**
-            //
-            // `willStartLiveScroll` below is the ordinary way a reader takes hold, and it covers a
-            // trackpad, a wheel with gesture phases and a drag of the scroller. A legacy mouse
-            // that emits no phase at all posts no live scroll notifications, and a reader on one
-            // must still be able to scroll up and stay there. So the position itself is the last
-            // word: if the view is no longer at the end and this file did not put it there, then
-            // nobody is holding it any more.
-            if holdsEnd, endLanded, !isPutting, viewportPlace == nil,
-               !isSettlingResizeAtEnd, !currentGeometry.isAtEnd {
-                let shown = currentGeometry
-                let session = shownSession?.rawValue ?? "-"
-                let evidence = releaseEvidence()
-                Log.transcript.notice("""
-                    end released in \(session, privacy: .public): moved to \(shown.offset, privacy: .public) of \
-                    \(shown.contentHeight, privacy: .public)pt, viewport \(shown.viewportHeight, privacy: .public)pt; \
-                    \(evidence, privacy: .public)
-                    """)
-                // A turn later the stack is the task's own and names nobody.
-                if !isReplayingClipMove { sayStack(as: "release stack") }
-                releaseEnd()
             }
             // The reader is moving, so preparation stops until the view settles again.
             warmWork?.cancel()
@@ -2083,7 +1918,6 @@ struct TranscriptTable: NSViewRepresentable {
         @objc private func liveScrollBegan() {
             guard !isLiveScrolling else { return }
             isLiveScrolling = true
-            isPlaced = true
             setLiveScrollClipping(true)
             // The reader outranks every standing claim on this view, including one made by a
             // follower that is about to be paused for exactly this reason.
@@ -2182,11 +2016,7 @@ struct TranscriptTable: NSViewRepresentable {
                 owedHeights.formUnion(deferredWarmHeights)
                 deferredWarmHeights.removeAll()
                 drainOwedHeights()
-                if isSettlingResizeAtEnd {
-                    putEnd()
-                    reportGeometry()
-                    isSettlingResizeAtEnd = false
-                }
+                settlePlace()
                 (tableView as? TranscriptTableView)?.alignRowOrigins()
                 censusOfTheScreen(settled: true)
                 // **A transcript with rows in it and none of them on screen, once it has stopped
@@ -2205,7 +2035,6 @@ struct TranscriptTable: NSViewRepresentable {
                         coordinator: self
                     ))
                 }
-                comparePlace()
                 onSettled?()
                 warmAhead()
             }
@@ -2293,11 +2122,9 @@ struct TranscriptTable: NSViewRepresentable {
                     deferredWarmHeights.formUnion(movedIDs)
                     return
                 }
-                let wasAtEnd = isFollowingAlong
-                let anchor = centreAnchor()
                 isApplyingWarmHeights = true
                 noteHeights(moved)
-                keepPlace(wasAtEnd: wasAtEnd, anchor: anchor)
+                reconcile()
                 isApplyingWarmHeights = false
                 reportGeometry()
                 // The next batch is old history, not part of this frame. Continue until the
@@ -2344,17 +2171,10 @@ struct TranscriptTable: NSViewRepresentable {
                 settleWidth()
                 return
             }
-            // Read by `viewportWillResize` before AppKit moved the clip view, when it was still
-            // true. Taken here so the viewport's own correction does not place the reader a
-            // second time against heights that are about to change.
-            let place = viewportPlace
-            viewportWork?.cancel()
-            viewportWork = nil
-            viewportPlace = nil
             // Measured against the width being left behind.
             warmWork?.cancel()
             warmWork = nil
-            rewidth(keeping: place, withMargin: false)
+            rewidth(withMargin: false)
             settleWidth()
         }
 
@@ -2368,7 +2188,7 @@ struct TranscriptTable: NSViewRepresentable {
                 try? await Task.sleep(for: TranscriptPaneHold.settle)
                 guard !Task.isCancelled, let self else { return }
                 resizeWork = nil
-                if !rewidth(keeping: nil, withMargin: true) { measureMargin() }
+                if !rewidth(withMargin: true) { measureMargin() }
             }
         }
 
@@ -2378,47 +2198,30 @@ struct TranscriptTable: NSViewRepresentable {
         private func measureMargin() {
             guard heights.isReady, !isLiveScrolling else { return }
             let rows = TranscriptPaneHold.eager(visible: visibleRows, count: entries.count)
-            let wasAtEnd = isFollowingAlong
-            let anchor = centreAnchor()
             measureExactly(rows)
             let moved = heightUpdates(in: rows)
             guard !moved.isEmpty else { return }
             noteHeights(moved)
-            keepPlace(wasAtEnd: wasAtEnd, anchor: anchor)
+            reconcile()
             reportGeometry()
         }
 
-        /// A composer drag changes only the viewport height, so `widthChanged` never sees it.
-        /// Save the reader's position before AppKit resizes the clip view and emits bounds
-        /// notifications. Reading it afterwards mistakes a shorter viewport for scrolling up.
-        private func viewportWillResize() {
-            guard !isLiveScrolling, viewportPlace == nil, heights.isReady else { return }
-            // A pane with no height has no reader in it yet: its place is the top row, and replayed
-            // after the first layout it threw a conversation just opened at its end back to the top.
-            guard TranscriptAnchor.canPlace(viewportHeight: Double(currentGeometry.viewportHeight)) else { return }
-            // The middle row, as every correction after the resize holds: anchored on the top row
-            // instead, an inspector opened and closed again left the reader tens of points away.
-            viewportPlace = PlaceBeforeResize(
-                wasAtEnd: holdsEnd || isFollowingAlong, anchor: centreAnchor()
-            )
-        }
-
+        /// A composer drag changes only the viewport height, so `widthChanged` never sees it. The
+        /// place is state, so nothing has to be read before AppKit moves the clip view: a move made
+        /// while the pane resizes is never the reader's.
         private func viewportDidResize() {
-            applyPendingPlacement()
+            // Before the reveal, so what fades in is the place rather than the top row.
+            if landingIsOwed { land() }
             revealIfOwed()
-            guard viewportPlace != nil else { return }
+            guard heights.isReady else { return }
             viewportWork?.cancel()
             viewportWork = Task { @MainActor [weak self] in
-                guard !Task.isCancelled, let self, !isLiveScrolling,
-                      let place = viewportPlace,
-                      TranscriptAnchor.canPlace(viewportHeight: Double(currentGeometry.viewportHeight))
-                else { return }
+                guard !Task.isCancelled, let self, !isLiveScrolling else { return }
                 viewportWork = nil
                 // Layout must finish before measuring the newly exposed rows. In particular,
                 // never place the reader against a transient zero-height clip view.
-                keepPlace(wasAtEnd: place.wasAtEnd, anchor: place.anchor)
+                reconcile()
                 (tableView as? TranscriptTableView)?.alignRowOrigins()
-                viewportPlace = nil
                 reportGeometry()
                 scheduleSettle()
             }
@@ -2441,9 +2244,10 @@ struct TranscriptTable: NSViewRepresentable {
         /// The conversation a pane was pointed at is in, and the pane is about to fade to it.
         /// A reflow, because the pane may have changed width while it drew nothing.
         func holdEnded() {
-            rewidth(keeping: nil, withMargin: true)
-            // An end refused for want of a height is landed before the fade, whatever the width did.
-            if holdsEnd, !endLanded { putEnd() }
+            rewidth(withMargin: true)
+            // A place asked for before the pane had a height is landed before the fade, whatever
+            // the width did.
+            if landingIsOwed { land() } else { reconcile() }
             // The first upward scroll otherwise does all of the older rows' height work itself.
             // Start the same cancellable preparation used after a scroll once the new pane is
             // visible and its landing has been measured.
@@ -2472,10 +2276,8 @@ struct TranscriptTable: NSViewRepresentable {
             owedWork = nil
             owedHeights.removeAll()
             deferredWarmHeights.removeAll()
-            forgetKeptPlace()
-            pendingPlacement = nil
-            isPlaced = false
-            place = TranscriptScrollState()
+            place = TranscriptScrollState(place: nil)
+            landingIsOwed = false
             revealIsOwed = false
             // Entry ids repeat across conversations, so a row asked of the one being left would
             // be found in this one.
@@ -2515,28 +2317,13 @@ struct TranscriptTable: NSViewRepresentable {
         /// corrected by `noted` when they are drawn, which already outranks anything measured off
         /// screen. See `TranscriptRowHeights.rewidth`.
         @discardableResult
-        private func rewidth(keeping place: PlaceBeforeResize?, withMargin: Bool) -> Bool {
+        private func rewidth(withMargin: Bool) -> Bool {
             guard heights.rewidth(to: Double(columnWidth)) else { return false }
             let started = PaneLayoutTiming.isEnabled ? CACurrentMediaTime() : 0
             defer {
                 if PaneLayoutTiming.isEnabled {
                     PaneLayoutTiming.record("transcript.rewidth", CACurrentMediaTime() - started)
                 }
-            }
-            // Both read before anything moves under the reader, which for a resize was before
-            // AppKit moved the clip view. See `keepPlace` and `viewportWillResize`.
-            let wasAtEnd: Bool
-            let anchor: (id: TranscriptEntryID, delta: CGFloat)?
-            if let place {
-                wasAtEnd = place.wasAtEnd
-                anchor = place.anchor
-            } else if hasPlace {
-                wasAtEnd = isFollowingAlong
-                anchor = centreAnchor()
-            } else {
-                // Nothing to keep. A held end still lands through `keepPlace`.
-                wasAtEnd = false
-                anchor = nil
             }
             // **Before the measuring, and that is not tidiness.** A user bubble is capped at a
             // share of the pane's width, and the pane publishes that cap through this report. Rows
@@ -2551,30 +2338,20 @@ struct TranscriptTable: NSViewRepresentable {
             // also replaces every unknown row with a newly settled estimate, moving thousands
             // of rows during one resize. Only the measured landing needs new geometry now.
             noteHeights(heightUpdates(in: measured))
-            // **The standing instruction rather than a movement, for a reader who was at the end.**
-            //
-            // A movement is short of the end the moment anything below it changes size, and a
-            // reflow is followed by a burst of exactly that: every cell it redraws reports its own
-            // height a turn or two later. Reported as "sometimes I get placed a little higher and
-            // can't reach the bottom anymore". The instruction is self-releasing, so a reader who
-            // scrolls away in the next moment is not pinned: see `clipMoved`.
-            if wasAtEnd, !isFollowerDriving, !isLiveScrolling {
-                holdsEnd = true
-                endLanded = TranscriptAnchor.canPlace(viewportHeight: Double(currentGeometry.viewportHeight))
-                isSettlingResizeAtEnd = true
-                scheduleSettle()
-            }
-            keepPlace(wasAtEnd: wasAtEnd, anchor: anchor)
+            reconcile()
             reportGeometry()
+            // A reflow is followed by a burst of height reports a turn or two later, each of which
+            // can leave the end short: reported as "sometimes I get placed a little higher and
+            // can't reach the bottom anymore". The settle puts the place back once they are in.
+            if holdsEnd { scheduleSettle() }
             // And once more on the next turn, for the reason `goToEnd` says the end twice: a table
-            // lays out a height change on the pass after it is told about it, so a placement made
-            // on this one is resolved against numbers that are still moving.
+            // lays out a height change on the pass after it is told about it.
             placeWork?.cancel()
             placeWork = Task { @MainActor [weak self] in
                 await Task.yield()
                 guard !Task.isCancelled, let self, !isLiveScrolling else { return }
                 placeWork = nil
-                keepPlace(wasAtEnd: wasAtEnd, anchor: anchor)
+                reconcile()
                 reportGeometry()
             }
             TranscriptHoldCensus.released(estimated: heights.staleCount)

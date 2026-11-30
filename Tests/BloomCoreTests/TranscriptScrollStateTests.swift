@@ -170,4 +170,42 @@ struct TranscriptScrollStateTests {
         #expect(atEnd == .end)
         #expect(noRow == nil)
     }
+
+    @Test("the bottom of a window drawn short of the newest row is a row, not the end")
+    func endOfAnOlderWindow() {
+        let geometry = Self.stacked(rows: 50)
+        let read = State.read(offset: Self.end(of: geometry), row: .row(48), in: geometry, endIsLive: false)
+        #expect(read == .row(.row(48), delta: Self.rowHeight * 48 - Self.end(of: geometry)))
+    }
+
+    @Test("a pane nobody has placed writes nothing until a navigation or the reader names a place")
+    func unplaced() throws {
+        var state = State(place: nil)
+        let geometry = Self.stacked(rows: 50)
+        state.apply(.clipMoved(to: .row(.row(0), delta: 0), by: .table))
+        #expect(state.origin(in: geometry) == nil)
+        #expect(!state.isWritable(underHand: false, followerHoldsEnd: false))
+        let read = try #require(State.read(offset: Self.rowHeight * 10, row: .row(10), in: geometry))
+        state.apply(.clipMoved(to: read, by: .reader))
+        #expect(state.origin(in: geometry) == Self.rowHeight * 10)
+    }
+
+    /// Measured in the lab on a long upward trackpad sweep: 351 of 453 misses were a row above the
+    /// reader remeasured mid gesture, with the text sliding by the correction.
+    @Test("under the hand a row is still written and the end never is")
+    func underTheHand() {
+        #expect(State(place: .row(.row(4), delta: 12)).isWritable(underHand: true, followerHoldsEnd: false))
+        #expect(State(place: .aimed(.setup, anchor: 1)).isWritable(underHand: true, followerHoldsEnd: false))
+        #expect(!State(place: .end).isWritable(underHand: true, followerHoldsEnd: false))
+    }
+
+    /// Two things pinning one clip view is the instant pin winning with the travel invisible
+    /// underneath it. A follower that has let the end go no longer holds it, so the table does.
+    @Test("the end is left to a follower travelling to it, and written once it is not")
+    func followerHoldingTheEnd() {
+        let end = State(place: .end)
+        #expect(!end.isWritable(underHand: false, followerHoldsEnd: true))
+        #expect(end.isWritable(underHand: false, followerHoldsEnd: false))
+        #expect(State(place: .row(.row(4), delta: 0)).isWritable(underHand: false, followerHoldsEnd: true))
+    }
 }
