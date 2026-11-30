@@ -40,6 +40,10 @@ enum TranscriptSendProbe {
         follower.onStart = { controller.followerTookOver() }
         follower.onStop = { controller.followerHandedBack() }
         follower.onRest = { controller.goToEnd() }
+        // The follower runs only in a frontmost column of an active window, which this window never
+        // is: said here, or the probe measures the table's instant pin with no follower at all.
+        follower.isColumnActive = true
+        follower.isWindowActive = true
         let environment = TranscriptRowEnvironment(
             app: AppModel(), hoverHost: TranscriptHoverHost(), bubbleWidth: TranscriptBubbleWidth(),
             conversation: TranscriptConversationSelection(),
@@ -105,7 +109,8 @@ enum TranscriptSendProbe {
                 entries: entries(phase: phase), session: SessionID("send-probe"), controller: controller,
                 heightMemory: nil,
                 scale: 1, rowEnvironment: environment, onGeometryChange: { _ in }, onSettled: {},
-                onLiveScrollChange: { follower.isPaused = $0 }, onContentWillChange: { follower.nudge() }
+                onLiveScrollChange: { follower.isPaused = $0 }, onContentWillChange: { follower.nudge() },
+                followerHoldsEnd: { follower.isFollowing }
             )
         }
         let host = NSHostingView(rootView: root(phase: 0))
