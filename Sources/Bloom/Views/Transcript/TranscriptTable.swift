@@ -403,7 +403,11 @@ struct TranscriptTable: NSViewRepresentable {
         /// after the reader moved it. `reconcile` is the one thing that writes it to the screen.
         /// See `TranscriptScrollState`, and `TranscriptTableController.goToEnd` for why the end is
         /// a place rather than a movement.
-        private var place = TranscriptScrollState(place: nil)
+        ///
+        /// The end until the pane names another, because a conversation opens there unless a place
+        /// was remembered. A pane left at its top row while its rows came in measured that top for
+        /// nothing: 833ms of markdown in the lab, on every first visit.
+        private var place = TranscriptScrollState()
         private var placeBudget = TranscriptClipMove.Budget()
         /// A navigation made while the pane had no height, so its screen was never measured. In the
         /// lab, coming back to the middle of `longue` without this revealed it at nought.
@@ -1251,7 +1255,7 @@ struct TranscriptTable: NSViewRepresentable {
         /// The clicked row stays the place until the reader scrolls: a preview settles over several
         /// passes, each saying this again, and one dip near the end clamps the clip.
         func willResize(_ entryID: TranscriptEntryID) {
-            if case .row(let held, _)? = place.place, held == entryID { return }
+            if case .row(let held, _) = place.place, held == entryID { return }
             keepClicked(entryID)
         }
 
@@ -1840,6 +1844,10 @@ struct TranscriptTable: NSViewRepresentable {
         /// began at the end, the cells it redrew report their heights a turn or two later.
         private func settlePlace() {
             comparePlace()
+            reconcileIfMoved()
+        }
+
+        private func reconcileIfMoved() {
             guard let gap = placeGap, gap > Self.unmoved else { return }
             reconcile()
             reportGeometry()
@@ -2219,8 +2227,9 @@ struct TranscriptTable: NSViewRepresentable {
         func holdEnded() {
             rewidth(withMargin: true)
             // A place asked for before the pane had a height is landed before the fade, whatever
-            // the width did.
-            if landingIsOwed { land() } else { reconcile() }
+            // the width did. Otherwise only written if the view has left it, as a landed end is
+            // measured already.
+            if landingIsOwed { land() } else { reconcileIfMoved() }
             // The first upward scroll otherwise does all of the older rows' height work itself.
             // Start the same cancellable preparation used after a scroll once the new pane is
             // visible and its landing has been measured.
@@ -2251,7 +2260,7 @@ struct TranscriptTable: NSViewRepresentable {
             deferredWarmHeights.removeAll()
             // Entry ids repeat across conversations, so a row named in the one being left would be
             // found in this one.
-            place = TranscriptScrollState(place: nil)
+            place = TranscriptScrollState()
             landingIsOwed = false
             reconcileIsOwed = false
             revealIsOwed = false
