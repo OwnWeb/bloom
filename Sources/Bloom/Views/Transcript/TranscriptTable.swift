@@ -396,6 +396,9 @@ struct TranscriptTable: NSViewRepresentable {
         private var isApplyingWarmHeights = false
         /// AppKit can move the clip view before its row-height cache has finished updating.
         private var isNotingHeights = false
+        /// The table taking rows in or out, or rebuilding cells. A move of the clip view inside that
+        /// is geometry, and a place put back from inside it would reenter the table mid update.
+        private var isChangingRows = false
         private var clipMoveIsScheduled = false
         /// The last layout of a resize, waiting for the width to be still. See `settleWidth`.
         private var resizeWork: Task<Void, Never>?
@@ -711,6 +714,7 @@ struct TranscriptTable: NSViewRepresentable {
                 let inserted = IndexSet(integersIn: head).union(IndexSet(integersIn: tail))
                 measureExactly(inserted.intersection(IndexSet(integersIn: max(0, entries.count - 32)..<entries.count)))
             }
+            isChangingRows = true
             switch plan {
             case .nothing:
                 break
@@ -730,6 +734,7 @@ struct TranscriptTable: NSViewRepresentable {
                 // else should ever reach here.
                 tableView.reloadData()
             }
+            isChangingRows = false
 
             if remeasured {
                 // **The screen first, exactly.** A reset empties the cache under cells that are
@@ -746,9 +751,11 @@ struct TranscriptTable: NSViewRepresentable {
                 // them a second time in the same pass is the second half of the same mistake the
                 // plan above exists to stop; the measuring below still has to happen either way.
                 if plan != .reload {
+                    isChangingRows = true
                     tableView.reloadData(
                         forRowIndexes: changed, columnIndexes: IndexSet(integer: 0)
                     )
+                    isChangingRows = false
                 }
                 // **A key that has just moved is a key nothing has measured, and this pass is the
                 // cheapest moment to take it.** It used to go straight to `noteHeights`, which
@@ -1598,7 +1605,7 @@ struct TranscriptTable: NSViewRepresentable {
             if scroll?.isFollowerPutting == true { writers.insert(.follower) }
             if (tableView as? TranscriptTableView)?.isResizingDocument == true { writers.insert(.documentResize) }
             // The table being told heights moves rows under the clip view outside its frame change too.
-            if isNotingHeights || isApplyingWarmHeights { writers.insert(.documentResize) }
+            if isNotingHeights || isApplyingWarmHeights || isChangingRows { writers.insert(.documentResize) }
             if viewportMoved || scroll?.isResizingViewport == true { writers.insert(.viewportResize) }
             // Momentum goes on a moment after the last wheel event, as `watchForQuiet` allows.
             let readerHolds = isLiveScrolling || now - lastLiveScroll < Self.quietSeconds
@@ -1826,7 +1833,7 @@ struct TranscriptTable: NSViewRepresentable {
             place.apply(.navigated(.row(clicked.id, delta: Double(clicked.delta))))
         }
 
-        /// The reader's move names the place. A move nobody claims is put back at the next layout:
+        /// The reader's move names the place. A move nobody claims is put back at once:
         /// family B, a row's text view scrolling itself into view at the end of a live resize,
         /// took every pane off its end that way.
         private func followPlace(by writers: TranscriptClipMove.Writers, unexplained: Bool) {
@@ -1834,13 +1841,19 @@ struct TranscriptTable: NSViewRepresentable {
             if writers.contains(.reader), !writers.isDisjoint(with: [.documentResize, .viewportResize]) {
                 PaneLayoutTiming.count("transcript.move.readerInResize")
             }
-            if writers.isEmpty {
-                reconcileIsOwed = true
-                tableView?.needsLayout = true
-                return
-            }
+            if writers.isEmpty { return putPlaceBack() }
             guard TranscriptScrollState.isReaderMove(writers), let read = readPlace() else { return }
             place.apply(.clipMoved(to: read, by: writers))
+        }
+
+        /// At once, inside the move's own notification, rather than at the next layout: AppKit draws
+        /// in between, and an inspector opening showed a row's text view's 18pt scroll for a frame.
+        private func putPlaceBack() {
+            let writable = place.isWritable(
+                underHand: isLiveScrolling, followerHoldsEnd: followerHoldsEnd?() ?? false
+            )
+            guard writable, let scrollView, let origin = place.origin(in: placeGeometry) else { return }
+            put(CGFloat(origin), in: scrollView)
         }
 
         /// Under the hand the place is read again before anything moves, so a step of the hand that
