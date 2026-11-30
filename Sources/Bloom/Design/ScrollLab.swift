@@ -580,22 +580,18 @@ private final class ScrollLabRun: NSObject {
     ]
     private static let keySampleMs = 8
 
-    /// A reader who clicked into an answer and pages with the keyboard. The text view under the
-    /// centre of the transcript becomes this window's first responder, which takes focus from
-    /// nothing since the window is never key, and is handed the presses as the wheel is handed its
-    /// events. The furthest the view went is kept apart from where it ended, so a key that moved
+    /// A reader who clicked into an answer and pages with the keyboard. The answer text nearest the
+    /// centre becomes this window's first responder, which takes focus from nothing since the
+    /// window is never key, and is handed the presses as the wheel is handed its events. The furthest the view went is kept apart from where it ended, so a key that moved
     /// nothing is told from a page put straight back.
     private func key(_ step: [String: Any]) async -> [String: Any] {
         resolveScrollView()
-        guard let scroll, let window, let content = window.contentView else { return ["error": "no transcript"] }
+        guard let scroll, let window else { return ["error": "no transcript"] }
         let name = step["key"] as? String ?? "pageUp"
         guard let key = Self.pageKeys[name], let scalar = UnicodeScalar(key.character) else {
             return ["error": "unknown key \(name)"]
         }
-        let centre = scroll.convert(CGPoint(x: scroll.bounds.midX, y: scroll.bounds.midY), to: nil)
-        var view = content.hitTest(content.convert(centre, from: nil))
-        while let current = view, !(current is LinkTextView) { view = current.superview }
-        guard let text = view as? LinkTextView else { return ["error": "no text view under the centre"] }
+        guard let text = pageableText(in: scroll) else { return ["error": "no text view on screen"] }
         _ = window.makeFirstResponder(text)
         defer { _ = window.makeFirstResponder(nil) }
         let characters = String(Character(scalar))
@@ -616,6 +612,29 @@ private final class ScrollLabRun: NSObject {
             }
         }
         return ["moved": Double(scroll.contentView.bounds.origin.y - before), "furthest": Double(furthest)]
+    }
+
+    /// The answer text on screen nearest the centre that pages the transcript itself: one inside a
+    /// code fence pages the fence's own horizontal scroll view, and the transcript stays put.
+    private func pageableText(in scroll: NSScrollView) -> LinkTextView? {
+        guard let table = scroll.documentView as? NSTableView else { return nil }
+        let visible = scroll.contentView.documentVisibleRect
+        let rows = table.rows(in: visible)
+        var nearest: (text: LinkTextView, distance: CGFloat)?
+        for row in rows.location..<(rows.location + rows.length) {
+            guard let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false) else { continue }
+            for text in Self.textViews(in: cell) where text.enclosingScrollView === scroll {
+                let distance = abs(text.convert(text.bounds, to: table).midY - visible.midY)
+                if let current = nearest, current.distance <= distance { continue }
+                nearest = (text, distance)
+            }
+        }
+        return nearest?.text
+    }
+
+    private static func textViews(in view: NSView) -> [LinkTextView] {
+        if let text = view as? LinkTextView { return [text] }
+        return view.subviews.flatMap(textViews)
     }
 
     /// The view moved by the program a few points a frame, with no event at all, so a cost that
