@@ -85,5 +85,57 @@ class LiveEndJudgementTests(unittest.TestCase):
                              ["bouge au repos : change (résidu 0.50)"])
 
 
+class FollowJudgementTests(unittest.TestCase):
+    VIEWPORT, FRAME = 600.0, 1 / 120
+
+    def frames(self, gaps, document=10_000.0):
+        """One frame per gap from the end, in a document that does not change."""
+        return [[index * self.FRAME, document - self.VIEWPORT - gap, document, self.VIEWPORT, 0]
+                for index, gap in enumerate(gaps)]
+
+    def judge(self, label, frames, *, from_end=0, follow=True):
+        record = {"step": {"kind": "rest", "label": label}, "t0": 0, "t1": 1, "frames": frames,
+                  "place": {"fromEnd": from_end}, "result": {}}
+        return LAB.judge(record, {}, follow)
+
+    def test_a_gap_closing_over_several_frames_is_a_travel(self):
+        self.assertEqual(LAB.follow_track(self.frames([40, 30, 20, 12, 6, 2, 0]))["travels"], 1)
+
+    def test_a_view_held_at_the_end_shows_no_travel(self):
+        self.assertEqual(LAB.follow_track(self.frames([0] * 20))["travels"], 0)
+
+    def test_a_single_late_frame_is_not_a_travel(self):
+        self.assertEqual(LAB.follow_track(self.frames([0, 0, 20, 0, 0]))["travels"], 0)
+
+    def test_a_following_view_may_trail_the_end_while_it_travels(self):
+        entry = self.judge("suivi/texte/follow", self.frames([60, 40, 25, 12, 4, 0]), from_end=50)
+        self.assertEqual(entry["failures"], [])
+
+    def test_without_the_follower_the_same_trail_lets_the_end_go(self):
+        entry = self.judge("direct-longue/longue/follow", [], from_end=50, follow=False)
+        self.assertEqual(entry["failures"], ["décroche du direct (50 pt du bas)"])
+
+    def test_a_travel_taken_back_with_nothing_shrinking_fails(self):
+        entry = self.judge("suivi/texte/follow", self.frames([30, 20, 40, 20, 0]))
+        self.assertEqual(entry["failures"], ["recule pendant le suivi x1"])
+
+    def test_a_view_left_short_of_the_end_with_nothing_arriving_fails(self):
+        still = int(1.2 / self.FRAME)
+        entry = self.judge("suivi/texte/follow", self.frames([20] * still), from_end=20)
+        self.assertEqual(len(entry["failures"]), 1)
+        self.assertTrue(entry["failures"][0].startswith("s'arrête avant la fin"))
+
+    def test_a_jump_while_the_agent_writes_is_judged_on_reaching_the_following(self):
+        record = {"step": {"kind": "jump", "label": "suivi/texte/back"}, "t0": 0, "t1": 1, "frames": [],
+                  "place": {"fromEnd": 50}, "result": {"stable": False, "atEnd": False, "shifts": [[0, 10, 0.0, 0.5], [1, 12, 0.0, 0.5]]}}
+        self.assertEqual(LAB.judge(record, {}, True)["failures"], [])
+        record["place"]["fromEnd"] = 400
+        self.assertEqual(LAB.judge(record, {}, True)["failures"], ["décroche du direct (400 pt du bas)"])
+
+    def test_the_following_ends_at_the_end_once_the_agent_stops(self):
+        entry = self.judge("suivi/texte/after", [], from_end=30)
+        self.assertEqual(entry["failures"], ["lâche la fin (30 pt du bas)"])
+
+
 if __name__ == "__main__":
     unittest.main()
