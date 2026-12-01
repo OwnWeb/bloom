@@ -1145,6 +1145,10 @@ def follow_track(frames):
 
 
 def follow_failures(entry, frames, place):
+    # A display that sleeps stops every display link, the lab's and the follower's: a step with no
+    # frame at all measured nothing, and its place is wherever the last frame left it.
+    if not any(frame[2] > 0 for frame in frames):
+        return ["mesure invalide : aucune image, écran éteint ?"]
     track = entry["follow"] = follow_track(frames)
     entry["followHold"] = end_hold(frames, slack=FOLLOW_THRESHOLD)
     failures = live_end_failures(place, FOLLOW_THRESHOLD)
@@ -1450,19 +1454,22 @@ def follow_table(runs, builds, lines):
     if not followed:
         return 0
     lines += ["## Suivi animé (follower actif)", "",
-              "trajets vus (médiane des runs), écart le plus large pt (pire), images qui reculent (total), "
-              "plus long arrêt avant la fin ms (pire)", "",
+              "trajets vus par run (médiane des runs), écart le plus large pt (pire), images qui reculent "
+              "(total), plus long arrêt avant la fin ms (pire)", "",
               "| scénario | corpus | " + " | ".join(builds) + " |", "|---|---|" + "---|" * len(builds)]
     tracked = lambda entry: entry.get("follow")
     keys = list(dict.fromkeys((entry["scenario"], entry["corpus"]) for run in followed for entry in run["steps"]
                               if tracked(entry)))
     for scenario, corpus in keys:
         cells = []
-        for tracks in scenario_cells(followed, builds, scenario, corpus, tracked):
+        for build, tracks in zip(builds, scenario_cells(followed, builds, scenario, corpus, tracked)):
             if not tracks:
                 cells.append("n/a")
                 continue
-            cells.append(f"{median([track['travels'] for track in tracks]):.0f}, "
+            per_run = [sum(entry["follow"]["travels"] for entry in run["steps"]
+                           if (entry["scenario"], entry["corpus"]) == (scenario, corpus) and entry.get("follow"))
+                       for run in by_build(followed, build)]
+            cells.append(f"{median(per_run):.0f}, "
                          f"{max(track['widest'] for track in tracks):.0f} pt, "
                          f"{sum(track['backwards'] for track in tracks)}, "
                          f"{max(track['stuckMs'] for track in tracks):.0f} ms")
