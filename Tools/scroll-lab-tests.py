@@ -132,6 +132,10 @@ class FollowJudgementTests(unittest.TestCase):
         record["place"]["fromEnd"] = 400
         self.assertEqual(LAB.judge(record, {}, True)["failures"], ["décroche du direct (400 pt du bas)"])
 
+    def test_a_step_with_no_frame_measured_nothing(self):
+        entry = self.judge("suivi/texte/follow", [], from_end=72)
+        self.assertEqual(entry["failures"], ["mesure invalide : aucune image, écran éteint ?"])
+
     def test_the_following_ends_at_the_end_once_the_agent_stops(self):
         entry = self.judge("suivi/texte/after", [], from_end=30)
         self.assertEqual(entry["failures"], ["lâche la fin (30 pt du bas)"])
