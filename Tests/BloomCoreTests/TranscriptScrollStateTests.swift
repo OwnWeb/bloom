@@ -228,7 +228,7 @@ struct TranscriptScrollStateTests {
     func readerEndsTheTravel() {
         var state = State()
         state.apply(.grew(by: 50))
-        for writers: TranscriptClipMove.Writers in [.table, .documentResize, .viewportResize, .follower] {
+        for writers: TranscriptClipMove.Writers in [.table, .documentResize, .viewportResize] {
             state.apply(.clipMoved(to: .row(.row(3), delta: 0), by: writers))
         }
         #expect(state.place == .end)

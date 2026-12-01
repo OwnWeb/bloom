@@ -7,20 +7,14 @@ import Foundation
 /// says there is more below, and nothing here ever moves a view that somebody else has taken. That
 /// one rule is what makes the rest of this safe.
 ///
-/// ## Whose gap it is, which is not the same question as how wide it is
+/// ## The travel is a trail, and whose it is is not a guess
 ///
-/// That rule used to be a distance: a gap wider than `ScrollEnd.threshold` was abandoned, whatever
-/// had opened it. One number was answering two questions. "Has the reader scrolled away" is
-/// answered by a flag, because the reader either took the view or did not, and `ownsGap` is that
-/// flag: the caller put the view where it is and nothing has moved it since. "Has our own travel
-/// fallen behind" is a distance, and the answer to it is to catch up rather than to give up.
-///
-/// Reported as the transcript stopping following part way through a turn and never starting
-/// again. A stored row replacing the tail with a taller block, a tool result landing whole, a
-/// height correction below the fold or one starved display link frame each open a gap in a single
-/// step while the view is mid travel, and past ninety six points the following simply stopped:
-/// the link stayed up because a turn was still running, so `endLink` was never reached, and when
-/// the turn ended `endLink`'s own at-the-end guard meant nothing was handed back either.
+/// What arrives under a reader at the end opens a trail, how far short of the end the view is
+/// drawn, held in `TranscriptScrollState` and closed frame by frame. Whether the reader has
+/// scrolled away used to be read off the clip view against a mark, and a fold, a rounding or a
+/// clamp read as a reader leaving; it is an attributed move now, which ends the travel. A travel
+/// that has fallen behind, a tall block replacing the tail or one starved frame, is caught up
+/// rather than given up: the following used to stop there for the rest of the turn.
 ///
 /// ## Why a settle rather than a step per row
 ///
@@ -110,68 +104,6 @@ public enum TranscriptFollow {
         !reduceMotion
     }
 
-    /// What to do with the view this frame.
-    public enum Move: Equatable, Sendable {
-        /// Nothing. Either the view is at the end already, or the reader is somewhere else and it
-        /// is not this type's business.
-        case rest
-        /// Put the view's offset here.
-        case settle(Double)
-    }
-
-    /// Keep an arriving row's existing gap, limiting only a large forward catch-up.
-    /// The follower takes ownership before layout now. Rewinding an already pinned view used
-    /// to move the conversation down and then up again whenever "Working" changed its height.
-    public static func start(offset: Double, end: Double, grew: Double, ownsGap: Bool) -> Double {
-        guard grew > 0, end > 0, ownsGap, end - offset > ScrollEnd.threshold else { return offset }
-        return max(offset, end - takeBack)
-    }
-
-    /// How far above the follower's mark the view may stand and still be where it left it. A point
-    /// or two is a row's height correction rounding the origin: in the owner's log the follower let
-    /// the end go at 24,142.5 against a mark of 24,143.5. A wheel notch is tens of points.
-    public static let markSlack: Double = 2
-
-    /// Whether the view stands far enough above the follower's mark to be a reader scrolling up.
-    /// `shrunk` is how much shorter the document has become since the mark: a row above folding
-    /// moves the view up by its height, as the table keeps the text still or the clip view keeps
-    /// the origin inside the document, and in the owner's log that let the end go 450 points up.
-    public static func readerMovedUp(offset: Double, mark: Double, shrunk: Double = 0) -> Bool {
-        offset < mark - shrunk - markSlack
-    }
-
-    /// What is left of `shrunk` once it has explained the view moving up from `mark` to `offset`,
-    /// so a fold spent on one move cannot hide a reader's scroll on the next.
-    public static func shrinkLeft(offset: Double, mark: Double, shrunk: Double) -> Double {
-        max(0, shrunk - (mark - offset))
-    }
-
-    /// Where the view stands when following starts, the mark a later frame compares against to
-    /// tell a reader's scroll from its own. Nil in a pane not laid out yet: its origin is layout,
-    /// and read as a mark it made the first laid out frame look like a reader scrolling up.
-    public static func mark(origin: Double, viewportHeight: Double) -> Double? {
-        TranscriptAnchor.canPlace(viewportHeight: viewportHeight) ? origin : nil
-    }
-
-    /// This frame's offset, or `rest`.
-    ///
-    /// `frame` is the time since the last one, in seconds. `ownsGap` is whether the view is where
-    /// this object left it: see the header, and `start`.
-    public static func step(offset: Double, end: Double, frame: Double, ownsGap: Bool) -> Move {
-        guard end > 0 else { return .rest }
-        let gap = end - offset
-
-        // Below the end, which is content that has shrunk under the view: a row folded up, a
-        // streaming block replaced by a shorter stored one. There is nothing to watch travelling
-        // backwards, so it is simply put right.
-        guard gap > -arrived else { return .settle(end) }
-        guard gap > arrived else { return .rest }
-        // Somebody reading further up. Not ours, at any distance, ever.
-        if gap > ScrollEnd.threshold, !ownsGap { return .rest }
-        let left = closing(gap: gap, frame: frame)
-        return left == gap ? .rest : .settle(end - left)
-    }
-
     /// The gap a travel leaves after this frame, in points short of the end.
     ///
     /// Past `ScrollEnd.threshold` the travel has fallen behind, and is jumped rather than
@@ -189,11 +121,11 @@ public enum TranscriptFollow {
         return left <= arrived ? 0 : left
     }
 
-    /// Of what the document grew by, what landed below the line the reader was on, which is the
-    /// only part that is content arriving. Growth above that line moves it down by as much, and is
-    /// history put back behind the tail or a row above remeasured: travelled, it slid the text
-    /// down and back up again. Nought when that line's row has gone, a list rebuilt rather than
-    /// content arriving.
+    /// Of what the document grew by, what landed below the row at the top of the pane, which is
+    /// the only part that is content arriving. Growth above that row moves it down by as much, and
+    /// is history put back behind the tail or a row above remeasured: travelled, it slid the text
+    /// down and back up again. Nought when that row has gone, a list rebuilt rather than content
+    /// arriving.
     public static func arrivedBelow(documentGrew: Double, lineMoved: Double?) -> Double {
         guard let lineMoved, documentGrew > 0 else { return 0 }
         return max(0, documentGrew - max(0, lineMoved))
@@ -201,7 +133,7 @@ public enum TranscriptFollow {
 
     /// The gap once content has grown under a view travelling to the end: what arrived is added
     /// to the travel, so the text the eye was on stays put, and capped at `takeBack` past the
-    /// threshold, so a tall arrival is a settle rather than a tour. See `start`.
+    /// threshold, so a tall arrival is a settle rather than a tour. See `takeBack`.
     public static func trail(gap: Double, grew: Double) -> Double {
         guard grew > 0 else { return gap }
         let trailing = gap + grew

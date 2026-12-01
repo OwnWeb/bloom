@@ -1261,7 +1261,7 @@ struct TranscriptListView: View {
                 if refolded != unfolded { unfolded = refolded }
             }
         }
-        // The rest of what decides whether the follower may move anything, said out loud rather
+        // The rest of what decides whether a travel to the end may run, said out loud rather
         // than read from a body: it writes no state and reads none, so nothing else would tell it.
         // Both of these move when a person changes something about the window, which is not a
         // thing that happens while an answer arrives.

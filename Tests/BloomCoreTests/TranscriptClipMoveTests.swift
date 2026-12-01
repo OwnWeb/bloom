@@ -14,7 +14,7 @@ struct TranscriptClipMoveTests {
     @Test("any known writer explains a move, however far")
     func claimedMoves() {
         let writers: [TranscriptClipMove.Writers] = [
-            .table, .follower, .documentResize, .viewportResize, .reader, [.table, .documentResize]
+            .table, .documentResize, .viewportResize, .reader, [.table, .documentResize]
         ]
         for writer in writers {
             #expect(!TranscriptClipMove.isUnexplained(from: 30_000, to: 0, writers: writer))
