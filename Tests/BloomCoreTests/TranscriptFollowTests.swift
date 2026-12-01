@@ -348,4 +348,30 @@ struct TranscriptFollowTests {
         #expect(TranscriptFollow.shrinkLeft(offset: 7_161, mark: 7_361, shrunk: 450) == 250)
         #expect(TranscriptFollow.shrinkLeft(offset: 6_911, mark: 7_361, shrunk: 450) == 0)
     }
+
+    @Test("closing a gap never overshoots the end and spends the last half point at once")
+    func closingNeverOvershoots() {
+        var gap = TranscriptFollow.takeBack
+        var steps = 0
+        while gap > 0, steps < 1_000 {
+            let next = TranscriptFollow.closing(gap: gap, frame: 1.0 / 120)
+            #expect(next < gap)
+            #expect(next == 0 || next > TranscriptFollow.arrived)
+            gap = next
+            steps += 1
+        }
+        #expect(gap == 0)
+    }
+
+    @Test("a gap past the threshold is jumped to the take-back, never abandoned")
+    func closingFallenBehind() {
+        #expect(TranscriptFollow.closing(gap: 400, frame: 1.0 / 120) == TranscriptFollow.takeBack)
+    }
+
+    @Test("an arrival adds to the trail up to the threshold and is capped past it")
+    func trailOfAnArrival() {
+        #expect(TranscriptFollow.trail(gap: 10, grew: 28) == 38)
+        #expect(TranscriptFollow.trail(gap: 10, grew: 0) == 10)
+        #expect(TranscriptFollow.trail(gap: 60, grew: 60) == TranscriptFollow.takeBack)
+    }
 }

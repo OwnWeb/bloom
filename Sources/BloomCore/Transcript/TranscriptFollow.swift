@@ -166,22 +166,35 @@ public enum TranscriptFollow {
         // backwards, so it is simply put right.
         guard gap > -arrived else { return .settle(end) }
         guard gap > arrived else { return .rest }
-        if gap > ScrollEnd.threshold {
-            // Somebody reading further up. Not ours, at any distance, ever.
-            guard ownsGap else { return .rest }
-            // And the same distance when the gap is this object's own is a travel that has fallen
-            // behind, which is jumped rather than abandoned. To `takeBack` rather than to the end,
-            // so that the last of it is still something the eye can follow: this is what the same
-            // arrival would have looked like had every frame been on time.
-            return .settle(end - takeBack)
-        }
+        // Somebody reading further up. Not ours, at any distance, ever.
+        if gap > ScrollEnd.threshold, !ownsGap { return .rest }
+        let left = closing(gap: gap, frame: frame)
+        return left == gap ? .rest : .settle(end - left)
+    }
 
+    /// The gap a travel leaves after this frame, in points short of the end.
+    ///
+    /// Past `ScrollEnd.threshold` the travel has fallen behind, and is jumped rather than
+    /// abandoned. To `takeBack` rather than to the end, so that the last of it is still something
+    /// the eye can follow: this is what the same arrival would have looked like had every frame
+    /// been on time. The last half point is spent rather than watched, which is also what stops
+    /// the approach from asymptoting forever and holding the display link open.
+    public static func closing(gap: Double, frame: Double) -> Double {
+        guard gap > arrived else { return 0 }
+        guard gap <= ScrollEnd.threshold else { return takeBack }
         let elapsed = min(max(frame, 0), longestFrame)
-        guard elapsed > 0 else { return .rest }
+        guard elapsed > 0 else { return gap }
         let travelled = max(gap * (1 - exp(-elapsed / timeConstant)), min(gap, smallestStep))
-        let next = offset + travelled
-        // The last half point is spent rather than watched, and this is also what stops the
-        // approach from asymptoting forever and holding the display link open.
-        return end - next <= arrived ? .settle(end) : .settle(next)
+        let left = gap - travelled
+        return left <= arrived ? 0 : left
+    }
+
+    /// The gap once content has grown under a view travelling to the end: what arrived is added
+    /// to the travel, so the text the eye was on stays put, and capped at `takeBack` past the
+    /// threshold, so a tall arrival is a settle rather than a tour. See `start`.
+    public static func trail(gap: Double, grew: Double) -> Double {
+        guard grew > 0 else { return gap }
+        let trailing = gap + grew
+        return trailing > ScrollEnd.threshold ? takeBack : trailing
     }
 }
