@@ -1474,6 +1474,10 @@ def follow_table(runs, builds, lines):
                          f"{sum(track['backwards'] for track in tracks)}, "
                          f"{max(track['stuckMs'] for track in tracks):.0f} ms")
         lines.append(f"| {scenario} | {corpus} | " + " | ".join(cells) + " |")
+    # A plan with nothing written while a reader is at the end has nothing to travel to.
+    if not keys:
+        lines[-6:] = ["## Suivi animé (follower actif)", "", "Aucune phase de suivi dans ces runs.", ""]
+        return 0
     silent = [build for build in builds if by_build(followed, build) and not any(
         entry.get("follow", {}).get("travels") for run in by_build(followed, build) for entry in run["steps"])]
     lines += ["", f"Témoin : aucun trajet pour {', '.join(silent)}, le follower n'a pas tourné."
