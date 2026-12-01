@@ -1323,7 +1323,10 @@ struct TranscriptTable: NSViewRepresentable {
                 place.apply(.grew(by: Double(arrived)))
                 if place.isTravelling { onTravel?() }
             }
-            if holdsEnd, measuringEnd { return putEnd() }
+            // Not while travelling: the rows a travel is closing on were measured exactly as they
+            // landed, and measuring the last screen on every height of a stream cost four
+            // `putEnd` a second. The landing measures it once. See `advanceTravel`.
+            if holdsEnd, measuringEnd, !place.isTravelling { return putEnd() }
             guard let origin = place.origin(in: placeGeometry) else { return }
             put(CGFloat(origin), in: scrollView)
         }
@@ -1390,7 +1393,7 @@ struct TranscriptTable: NSViewRepresentable {
             guard place.isTravelling else { return false }
             guard !isLiveScrolling, !isNotingHeights, !isPutting else { return true }
             place.apply(.frame(elapsed: elapsed))
-            reconcile(measuringEnd: false)
+            reconcile(measuringEnd: !place.isTravelling)
             return place.isTravelling
         }
 
