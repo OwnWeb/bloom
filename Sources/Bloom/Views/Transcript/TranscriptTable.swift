@@ -1052,7 +1052,11 @@ struct TranscriptTable: NSViewRepresentable {
                 // way up. It is also what leaves a reader short of the end, the second half of "the
                 // pill does not go all the way down".
                 applyingDrawnHeights = owed
-                reconcile()
+                // Without measuring the end where arrivals are travelled to: these heights are the
+                // ones the rows drew at, and the document takes them on the next pass, so this
+                // `reconcile` sees no growth and measured the last screen once per line of a
+                // stream, which the follower holding the end never did.
+                reconcile(measuringEnd: !travelMayOpen)
                 applyingDrawnHeights = []
                 reportGeometry()
                 // A turn later, because a table lays a height change out on the pass after it is
@@ -1324,8 +1328,7 @@ struct TranscriptTable: NSViewRepresentable {
                 if place.isTravelling { onTravel?() }
             }
             // Not while travelling: the rows a travel is closing on were measured exactly as they
-            // landed, and measuring the last screen on every height of a stream cost four
-            // `putEnd` a second. The landing measures it once. See `advanceTravel`.
+            // landed. See `travelMayOpen` for the drain of drawn heights, which is the other half.
             if holdsEnd, measuringEnd, !place.isTravelling { return putEnd() }
             guard let origin = place.origin(in: placeGeometry) else { return }
             put(CGFloat(origin), in: scrollView)
@@ -1393,7 +1396,7 @@ struct TranscriptTable: NSViewRepresentable {
             guard place.isTravelling else { return false }
             guard !isLiveScrolling, !isNotingHeights, !isPutting else { return true }
             place.apply(.frame(elapsed: elapsed))
-            reconcile(measuringEnd: !place.isTravelling)
+            reconcile(measuringEnd: false)
             return place.isTravelling
         }
 
