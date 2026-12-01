@@ -483,7 +483,7 @@ GESTURES = {
 CLIMBS = {"molette": ["texte", "sousagents"], "trackpad": LONG, "frenetique": ["markdown", "outils"]}
 ALL_SCENARIOS = ["arrivee", "bascule", "molette", "trackpad", "frenetique", "saut", "redimension", "direct", "fleuve",
                  "direct-longue", "retour", "derive", "onglet", "neuve", "largeur", "vivant", "repli", "flux",
-                 "flux-lecture", "clavier"]
+                 "flux-lecture", "clavier", "suivi"]
 # Corpora whose workspace gets a second chat, so the pane can leave a conversation for another tab.
 TABBED = ["outils", "longue", "markdown", "neuve"]
 
@@ -721,6 +721,25 @@ def plan(manifest_path, output, size, scenarios):
             step("appendStop", f"{prefix}/stop")
             step("rest", f"{prefix}/after", ms=1000)
             visit(other, f"{prefix}/back")
+    if "suivi" in scenarios:
+        # Rows landing faster than a travel settles, so the follower is always mid travel: a reader
+        # who scrolls up then must keep their page, and the jump pill must start the following again.
+        for name in ["texte", "outils"]:
+            live = corpora[name]
+            prefix = f"suivi/{name}"
+            visit(name, f"{prefix}/select")
+            step("jump", f"{prefix}/to-end")
+            step("rest", f"{prefix}/rest-end", ms=1000)
+            step("append", f"{prefix}/start", session=live["session"], startSeq=live["rows"] + 400000,
+                 intervalMs=120)
+            step("rest", f"{prefix}/follow", ms=3000)
+            step("wheel", f"{prefix}/read-above", direction="up", lines=3, burst=1, intervalMs=40, until="count",
+                 count=4, timeoutMs=10000)
+            step("rest", f"{prefix}/reading", ms=2500)
+            step("jump", f"{prefix}/back")
+            step("rest", f"{prefix}/follow-again", ms=2500)
+            step("appendStop", f"{prefix}/stop")
+            step("rest", f"{prefix}/after", ms=1500)
     # After every scenario that appends, because the streamed text stays in its chat's tail.
     if "flux" in scenarios:
         # An answer streaming in under a reader at the end: the end has to be kept, delta by delta.
@@ -865,7 +884,7 @@ def gesture_checks(events, viewport, catch_up=4):
             "lateEvents": sum(1 for error in errors if error is not None and abs(error) > 2)}
 
 
-def analyse(path):
+def analyse(path, follow=False):
     records = [json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()]
     boot = next((record for record in records if record.get("kind") == "boot"), {})
     finished = any(record.get("kind") == "end" for record in records)
@@ -878,7 +897,7 @@ def analyse(path):
         if step["kind"] == "select":
             conversation = (step.get("workspace"), step.get("session"))
             reopened = left.get(conversation)
-        entry = judge(record, places)
+        entry = judge(record, places, follow)
         if step["kind"] == "select" and reopened:
             entry["failures"].extend(reopening_failures(reopened, entry["place"]))
         if step["kind"] == "resize":
@@ -890,7 +909,7 @@ def analyse(path):
     return {"trace": str(path), "boot": boot, "finished": finished, "steps": results}
 
 
-def judge(record, places):
+def judge(record, places, follow=False):
     step, result, frames = record["step"], record.get("result", {}), record.get("frames", [])
     label = step.get("label", "")
     scenario, corpus, phase = (label.split("/") + ["", ""])[:3]
@@ -915,15 +934,18 @@ def judge(record, places):
             "slides": slides(result.get("shifts", [])), "documentMoves": entry["document"]["count"],
             "longestMs": max(first, entry["frames"]["longest"]), "stable": result.get("stable", True)}
         if following_live_end(scenario, phase):
-            failures.extend(live_end_failures(place))
+            failures.extend(live_end_failures(place, FOLLOW_THRESHOLD if follow else END_SLACK))
         elif not result.get("stable", True):
             failures.append("jamais au repos")
-        if entry["arrival"]["slides"]:
+        # In `suivi` the agent goes on writing through the jump, so the end moves under it and the
+        # rows it lands shift the text: what is judged there is reaching the following, not a rest.
+        writing = scenario == "suivi"
+        if entry["arrival"]["slides"] and not writing:
             failures.append(f"recalage visible x{len(entry['arrival']['slides'])}")
-        if kind == "jump" and not result.get("atEnd"):
+        if kind == "jump" and not result.get("atEnd") and not writing:
             failures.append("saut : pas arrivé en bas")
     elif kind in ("rest", "resize"):
-        judge_rest(entry, scenario, phase, result, frames, place)
+        judge_rest(entry, scenario, phase, result, frames, place, follow)
     elif kind == "pane":
         judge_pane(entry, result, place)
     elif kind == "capture":
@@ -1005,7 +1027,7 @@ def judge_key(entry, step, result, place):
         entry["failures"].append(f"page reprise ({furthest:.0f} pt parcourus, {moved:.0f} pt gardés)")
 
 
-def judge_rest(entry, scenario, phase, result, frames, place):
+def judge_rest(entry, scenario, phase, result, frames, place, follow=False):
     pixels = result.get("pixels")
     entry["rest"] = {"pixels": pixels, "anchorDrift": result.get("anchorDrift"), "blank": result.get("blank"),
                      "originDrift": origin_drift(frames)}
@@ -1014,6 +1036,12 @@ def judge_rest(entry, scenario, phase, result, frames, place):
         moved = slides(result.get("shifts", []))
         if moved:
             entry["failures"].append(f"recalage visible au redimensionnement x{len(moved)}")
+        return
+    if follow and following_live_end(scenario, phase):
+        entry["failures"].extend(follow_failures(entry, frames, place))
+        return
+    if follow and phase == "after" and scenario in SETTLES_AT_END:
+        entry["failures"].extend(end_failures(place))
         return
     if following_live_end(scenario, phase):
         entry["failures"].extend(live_end_failures(place))
@@ -1026,7 +1054,7 @@ def judge_rest(entry, scenario, phase, result, frames, place):
     if scenario == "repli":
         entry["failures"].extend(end_failures(place))
         return
-    live = scenario.startswith(("direct", "vivant-"))
+    live = scenario.startswith(("direct", "vivant-", "suivi"))
     # Rows an agent wrote can still land just after it stops, and a reader at the end follows them.
     if live and phase == "after" and place.get("fromEnd", 0) <= 4:
         return
@@ -1062,13 +1090,71 @@ def following_live_end(scenario, phase):
         return phase in ("follow", "after")
     if scenario.startswith("direct") or scenario == "repli":
         return phase == "follow"
+    if scenario == "suivi":
+        return phase in ("back", "follow", "follow-again")
     return scenario.startswith("vivant-") and phase in ("back", "rest-back")
 
 
-def live_end_failures(place):
-    if place.get("fromEnd", 0) > 4:
+# How far above the end a view still holds it, without the follower: a clip view's rounding.
+END_SLACK = 4
+
+
+def live_end_failures(place, limit=END_SLACK):
+    if place.get("fromEnd", 0) > limit:
         return [f"décroche du direct ({place['fromEnd']:.0f} pt du bas)"]
     return []
+
+
+# `TranscriptFollow`'s own figures. The follower trails the end by up to its take-back on purpose,
+# and a gap past `ScrollEnd.threshold` is a reader somewhere else, so a following view stays under it.
+FOLLOW_THRESHOLD = 96
+FOLLOW_ARRIVED = 0.5
+# A travel is this many frames closing a gap: one frame short of the end is a late frame, not an
+# animation, and counting it would let a build with no follower pass the witness.
+TRAVEL_FRAMES = 3
+# Scenarios whose reader is at the end when the agent stops, so the following ends there.
+SETTLES_AT_END = ("flux", "direct-longue", "repli", "suivi")
+
+
+def follow_track(frames):
+    """What the follower did over a step. `travels`: runs of `TRAVEL_FRAMES` frames closing a gap
+    under the threshold, the witness that it ran at all. `widest`: the widest gap seen. `backwards`:
+    frames where the view went up with nothing shrinking, a travel taken back. `stuckMs`: the
+    longest stretch short of the end with nothing arriving and the view not moving."""
+    present = [frame for frame in frames if frame[2] > 0]
+    travels, closing, widest, backwards, stuck, since = 0, 0, 0.0, 0, 0.0, None
+    for before, frame in zip(present, present[1:]):
+        if frame[4] != before[4]:
+            closing, since = 0, None
+            continue
+        was = before[2] - before[3] - before[1]
+        gap = frame[2] - frame[3] - frame[1]
+        widest = max(widest, gap)
+        closing = closing + 1 if FOLLOW_ARRIVED < was <= FOLLOW_THRESHOLD and gap < was else 0
+        if closing == TRAVEL_FRAMES - 1:
+            travels += 1
+        if frame[1] < before[1] - FOLLOW_ARRIVED and frame[2] >= before[2]:
+            backwards += 1
+        idle = gap > END_SLACK and frame[2] == before[2] and abs(frame[1] - before[1]) < FOLLOW_ARRIVED
+        if idle:
+            since = before[0] if since is None else since
+            stuck = max(stuck, (frame[0] - since) * 1000)
+        else:
+            since = None
+    return {"travels": travels, "widest": widest, "backwards": backwards, "stuckMs": stuck}
+
+
+def follow_failures(entry, frames, place):
+    track = entry["follow"] = follow_track(frames)
+    entry["followHold"] = end_hold(frames, slack=FOLLOW_THRESHOLD)
+    failures = live_end_failures(place, FOLLOW_THRESHOLD)
+    if entry["followHold"]["longestMs"] > LET_GO_MS:
+        failures.append(f"décroche pendant le suivi ({entry['followHold']['longestMs']:.0f} ms)")
+    if track["stuckMs"] > LET_GO_MS:
+        failures.append(f"s'arrête avant la fin ({track['stuckMs']:.0f} ms)")
+    if track["backwards"]:
+        failures.append(f"recule pendant le suivi x{track['backwards']}")
+    return failures
 
 
 def same_place(left, right):
@@ -1142,9 +1228,10 @@ def report(directory):
     for run_directory in sorted(directories):
         trace = run_directory / "run.ndjson"
         meta_path = trace.with_suffix(".meta.json")
-        analysed = analyse(trace) if trace.exists() else {
+        meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
+        analysed = analyse(trace, meta.get("follow", False)) if trace.exists() else {
             "trace": str(trace), "boot": {}, "finished": False, "steps": []}
-        analysed["meta"] = json.loads(meta_path.read_text()) if meta_path.exists() else {}
+        analysed["meta"] = meta
         if analysed["meta"].get("exitStatus", 0) != 0:
             analysed["finished"] = False
         trace.with_suffix(".analysis.json").write_text(json.dumps(analysed, indent=1))
@@ -1159,6 +1246,7 @@ def report(directory):
              f" ({len(unfinished)} interrompus). Charge avant chaque run : "
              + ", ".join(f"{run['meta'].get('loadBefore', 0):.1f}" for run in runs) + ".", ""]
     broken = invariant_table(runs, builds, lines)
+    broken += follow_table(runs, builds, lines)
     fluidity_table(runs, builds, lines)
     arrival_table(runs, builds, lines)
     switch_table(runs, builds, lines)
@@ -1309,6 +1397,8 @@ def streaming_rest(scenario, phase):
     workspace's in `vivant` and `neuve`."""
     if scenario.startswith("direct") or scenario == "flux":
         return phase == "follow"
+    if scenario == "suivi":
+        return phase in ("follow", "follow-again")
     if scenario == "flux-lecture":
         return phase == "reading"
     return scenario.startswith(("vivant-", "neuve")) and phase == "working"
@@ -1351,6 +1441,37 @@ def hold_table(runs, builds, lines):
                          f"({max(hold['longestMs'] for hold in holds):.0f})")
         lines.append(f"| {scenario} | {corpus} | " + " | ".join(cells) + " |")
     lines.append("")
+
+
+def follow_table(runs, builds, lines):
+    """The follower, in runs made with `--follow`: whether it ran, and how it travelled. A build
+    with no travel at all failed the witness, and every other figure of it measures nothing."""
+    followed = [run for run in runs if run["meta"].get("follow")]
+    if not followed:
+        return 0
+    lines += ["## Suivi animé (follower actif)", "",
+              "trajets vus (médiane des runs), écart le plus large pt (pire), images qui reculent (total), "
+              "plus long arrêt avant la fin ms (pire)", "",
+              "| scénario | corpus | " + " | ".join(builds) + " |", "|---|---|" + "---|" * len(builds)]
+    tracked = lambda entry: entry.get("follow")
+    keys = list(dict.fromkeys((entry["scenario"], entry["corpus"]) for run in followed for entry in run["steps"]
+                              if tracked(entry)))
+    for scenario, corpus in keys:
+        cells = []
+        for tracks in scenario_cells(followed, builds, scenario, corpus, tracked):
+            if not tracks:
+                cells.append("n/a")
+                continue
+            cells.append(f"{median([track['travels'] for track in tracks]):.0f}, "
+                         f"{max(track['widest'] for track in tracks):.0f} pt, "
+                         f"{sum(track['backwards'] for track in tracks)}, "
+                         f"{max(track['stuckMs'] for track in tracks):.0f} ms")
+        lines.append(f"| {scenario} | {corpus} | " + " | ".join(cells) + " |")
+    silent = [build for build in builds if by_build(followed, build) and not any(
+        entry.get("follow", {}).get("travels") for run in by_build(followed, build) for entry in run["steps"])]
+    lines += ["", f"Témoin : aucun trajet pour {', '.join(silent)}, le follower n'a pas tourné."
+              if silent else "Témoin : le follower a tourné dans chaque build.", ""]
+    return len(silent)
 
 
 def fold_table(runs, builds, lines):
