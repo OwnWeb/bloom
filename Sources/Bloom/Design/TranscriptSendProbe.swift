@@ -40,9 +40,8 @@ enum TranscriptSendProbe {
     private static func run() async {
         let controller = TranscriptTableController()
         let follower = TranscriptLiveEndFollower()
-        follower.onStart = { controller.followerTookOver() }
-        follower.onStop = { controller.followerHandedBack() }
-        follower.onRest = { controller.goToEnd() }
+        follower.onFrame = { controller.advanceTravel(by: $0) }
+        follower.onHalt = { controller.settleTravel() }
         // The follower runs only in a frontmost column of an active window, which this window never
         // is: said here, or the probe measures the table's instant pin with no follower at all.
         follower.isColumnActive = true
@@ -113,8 +112,8 @@ enum TranscriptSendProbe {
                 entries: entries(phase: phase), session: SessionID("send-probe"), controller: controller,
                 heightMemory: nil,
                 scale: 1, rowEnvironment: environment, onGeometryChange: { _ in }, onSettled: {},
-                onLiveScrollChange: { follower.isPaused = $0 }, onContentWillChange: { follower.nudge() },
-                followerHoldsEnd: { follower.isFollowing }
+                onLiveScrollChange: { _ in }, travelsToEnd: { follower.travelsNow },
+                onTravel: { follower.wake() }
             )
         }
         let host = NSHostingView(rootView: root(phase: 0))
@@ -144,7 +143,8 @@ enum TranscriptSendProbe {
         host.layoutSubtreeIfNeeded()
         let beginning = scroll.contentView.bounds.minY
         check(abs(beginning - before) <= 1, "send jumped to the new end before its first animation frame")
-        check(follower.isFollowing, "follower did not take ownership before insertion")
+        // A short conversation does not grow, so it has nothing to travel.
+        if !isShort { check(controller.isTravelling, "the send opened no travel to the end") }
         if let table = scroll.documentView as? NSTableView {
             let bubbleTop = table.rect(ofRow: history.count + 1).minY - beginning
             if isShort {
@@ -197,8 +197,8 @@ enum TranscriptSendProbe {
         if let low = heights.min(), let high = heights.max() {
             check(high - low <= 1, "temporary and saved message handoff exposed a transient height")
         }
-        // A follower that stops owning the end mid travel, as six did in real use with nobody
-        // having moved: the place is still the end, so the table pins it rather than leave it.
+        // A clock stopped mid travel, a window sent behind another: the place is still the end, so
+        // the travel is settled rather than left short of it.
         host.rootView = root(phase: 4)
         host.layoutSubtreeIfNeeded()
         for _ in 0..<Self.framesBeforeStop {

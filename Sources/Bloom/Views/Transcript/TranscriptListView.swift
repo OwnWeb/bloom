@@ -163,10 +163,9 @@ struct TranscriptListView: View {
     /// position, and a new message should leave them there.
     /// `TranscriptAnchor.isAtEnd` is the exact test and its doc comment already draws the line.
     ///
-    /// Exact, and then the two standing claims to be there, because neither of those is a reader
-    /// who has gone anywhere: `TranscriptTableController.holdsEnd` is somebody having asked for
-    /// the end out loud, and `TranscriptLiveEndFollower.isFollowing` is a turn being watched
-    /// arrive, which parks the view up to `TranscriptFollow.takeBack` behind the end on purpose.
+    /// Exact, and then the standing claim to be there, because that is not a reader who has gone
+    /// anywhere: `TranscriptTableController.holdsEnd` is the place being the end, which a travel to
+    /// it draws up to `TranscriptFollow.takeBack` short on purpose.
     @State private var atLiveEnd = GeometryBox(false)
 
     /// Which rows have only just turned up, so they settle in rather than appear at full opacity
@@ -183,7 +182,7 @@ struct TranscriptListView: View {
 
     @State private var controller = TranscriptTableController()
     @State private var liveEndRequest = TranscriptLiveEndRequest()
-    /// What keeps the view with the newest row while a turn runs. See `TranscriptLiveEndFollower`.
+    /// The clock of the travel to the newest row while a turn runs. See `TranscriptLiveEndFollower`.
     /// Nothing in this body reads it, on purpose: it writes no SwiftUI state, so following a turn
     /// costs no pass over this list.
     @State private var follower = TranscriptLiveEndFollower()
@@ -1175,22 +1174,14 @@ struct TranscriptListView: View {
             onGeometryChange: { measured($0) },
             onSettled: { remember() },
             onLiveScrollChange: { hasHold in
-                // **A hand on the wheel outranks anything this view asked for.** The follower is
-                // paused rather than stopped, and for the momentum too: a flick that lands near
-                // the live end is still the reader's own movement, and something pulling the last
-                // few points out from under it is the same interruption a drag would be.
-                follower.isPaused = hasHold
                 isLiveScrolling.value = hasHold
                 guard hasHold else { return }
                 // A card that stayed up while the content moved under it would be pointing at a
                 // chip that is no longer there.
                 hoverHost.request = nil
-                // And a view that goes on dragging somebody somewhere after they have grabbed it
-                // is the worst thing in this file.
-                follower.seekLiveEnd(false)
             },
-            onContentWillChange: { follower.nudge() },
-            followerHoldsEnd: { follower.isFollowing },
+            travelsToEnd: { follower.travelsNow },
+            onTravel: { follower.wake() },
             quoteSelection: quoteSelection
         )
         // Text scrolling up used to be cut off hard against the tab strip, a line sliced through
@@ -1269,16 +1260,6 @@ struct TranscriptListView: View {
                 )
                 if refolded != unfolded { unfolded = refolded }
             }
-            // A row has landed, so the end of the content has moved. Between rows the tail grows
-            // without any of this being told, which is what `isStreaming` below is for.
-            follower.nudge()
-        }
-        // Whether an answer is arriving, which is the one input the follower needs that moves
-        // while a turn runs. In a child rather than in an `onChange` here: the value expression of
-        // an `onChange` is evaluated inside the body it is written on, so this one made the list's
-        // whole `entries` pass a cost of the stream. See `TranscriptStreamingSignal`.
-        .background {
-            TranscriptStreamingSignal(transcript: transcript) { follower.isStreaming = $0 }
         }
         // The rest of what decides whether the follower may move anything, said out loud rather
         // than read from a body: it writes no state and reads none, so nothing else would tell it.
@@ -1343,26 +1324,10 @@ struct TranscriptListView: View {
             arrivalSession = nil
         }
         .task(id: transcript.session.id) {
-            // Cleared only by this arrival: a cancelled one ends after the next has begun, which
-            // can be the same conversation again.
-            let arrival = UUID()
-            follower.arriving = arrival
-            follower.label = transcript.session.id.rawValue
-            defer { if follower.arriving == arrival { follower.arriving = nil } }
-            // **The table's half of the hand-off with the follower, and it is the argument the
-            // lazy stack made about `ScrollPosition` arriving in AppKit.**
-            //
-            // There, a position standing at `.bottom` was reapplied by SwiftUI on every layout
-            // pass that grew the content, so the follower's take-back was overwritten before it
-            // could be drawn and the edge had to be let go of while it drove. Here the standing
-            // instruction is this file's own, and the same two hand-offs settle the same fight:
-            // the follower says when it takes the view, and says when it has put it down.
-            // The controller rather than this view, for the reason the lazy stack captured a
-            // `State` box rather than `self`: the view holds the follower, the follower would hold
-            // the closure, and a pane torn down mid turn would leave both of them behind.
-            follower.onStart = { [controller] in controller.followerTookOver() }
-            follower.onStop = { [controller] in controller.followerHandedBack() }
-            follower.onRest = { [controller] in controller.goToEnd() }
+            // The controller rather than this view: the view holds the follower, the follower would
+            // hold the closure, and a pane torn down mid turn would leave both of them behind.
+            follower.onFrame = { [controller] in controller.advanceTravel(by: $0) }
+            follower.onHalt = { [controller] in controller.settleTravel() }
             await transcript.load()
             // The window, now that the rows are loaded. The initialiser and the session's
             // `onChange` both ran before this, against a session that had not loaded yet.
@@ -1408,11 +1373,11 @@ struct TranscriptListView: View {
             controller.arrived()
             let shown = controller.geometry
             let holdsEnd = controller.holdsEnd
-            let following = follower.isFollowing
+            let travelling = controller.isTravelling
             Log.transcript.notice("""
                 revealed \(transcript.session.id.rawValue, privacy: .public) at \(shown.offset, privacy: .public) of \
                 \(shown.contentHeight, privacy: .public)pt, viewport \(shown.viewportHeight, privacy: .public)pt, \
-                holding the end: \(holdsEnd, privacy: .public), following: \(following, privacy: .public)
+                holding the end: \(holdsEnd, privacy: .public), travelling: \(travelling, privacy: .public)
                 """)
             SwitchTrace.mark("transcript.revealed", workspace: transcript.workspace?.id)
             SwitchTrace.markOnScreen("transcript.revealed", workspace: transcript.workspace?.id)
@@ -1460,7 +1425,6 @@ struct TranscriptListView: View {
             return
         }
         if !wasActive { Task { await transcript.reconcileStoredRows() } }
-        follower.nudge()
     }
 
     // MARK: - Geometry
@@ -1492,8 +1456,7 @@ struct TranscriptListView: View {
         if TranscriptResume.measuresWriteTarget(writingTo: writingTo?.session, showing: transcript.session.id) {
             contentOffset.value = table.offset
             if let place { topPlace.value = place }
-            atLiveEnd.value = table.isAtEnd || controller.holdsEnd || follower.isFollowing
-                || follower.isSeekingLiveEnd
+            atLiveEnd.value = table.isAtEnd || controller.holdsEnd
         }
 
         let measured = TranscriptGeometry(
@@ -1582,9 +1545,7 @@ struct TranscriptListView: View {
     /// Takes the reader straight to the newest row when they press the jump pill. `goToEnd` holds
     /// that position while the tail and newly realised rows change height.
     private func goToLiveEnd() {
-        follower.seekLiveEnd(true)
         controller.goToEnd()
-        follower.seekLiveEnd(false)
     }
 
     /// Where a passage selected in this conversation is quoted. Only where there is a composer to
@@ -1709,8 +1670,6 @@ struct TranscriptListView: View {
             let entry: TranscriptEntryID = part == 0 ? .row(seq) : .answerPart(seq: seq, part: part)
             controller.scroll(to: entry, delta: CGFloat(delta))
         case .liveEnd:
-            // As the jump pill does: a follower started on a table still at its top owns no gap,
-            // and while it drives `goToEnd` sets no standing end to retry once the pane is laid out.
             goToLiveEnd()
         case .offset(let y):
             controller.scroll(toY: y)
