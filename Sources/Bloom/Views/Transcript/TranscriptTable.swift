@@ -103,18 +103,15 @@ final class TranscriptTableController {
     /// a few points short of it.
     var holdsEnd: Bool { coordinator?.holdsEnd ?? false }
 
-    /// **`TranscriptLiveEndFollower` is driving the clip view from here on**, and answers whether
-    /// the gap it is about to travel is its own: it is when the reader's place is the end.
-    ///
-    /// Both moving the view at the live end is the two of them fighting, one at 120Hz and one per
-    /// height correction, and what reaches the screen is the instant pin with the travel invisible
-    /// underneath it. So the table leaves the end to the follower while it holds it: see
-    /// `TranscriptTable.followerHoldsEnd`.
-    func followerTookOver() -> Bool { coordinator?.followerTookOver() ?? false }
+    /// One frame of the travel to the end, answering whether any is left. Said by
+    /// `TranscriptLiveEndFollower`, which is only the clock: the trail is the place's.
+    func advanceTravel(by elapsed: Double) -> Bool { coordinator?.advanceTravel(by: elapsed) ?? false }
 
-    /// The follower's link has gone down, wherever it left the view. See
-    /// `TranscriptLiveEndFollower.onStop`, which carries why this cannot be `onRest`.
-    func followerHandedBack() { coordinator?.followerHandedBack() }
+    /// The travel ends here and now, the view put at the end. See `TranscriptLiveEndFollower.stop`.
+    func settleTravel() { coordinator?.settleTravel() }
+
+    /// Whether the view is travelling to the end, drawn short of it on purpose.
+    var isTravelling: Bool { coordinator?.isTravelling ?? false }
 
     func scroll(to entryID: TranscriptEntryID, anchor: UnitPoint) {
         coordinator?.scroll(to: entryID, anchor: anchor)
@@ -183,10 +180,9 @@ final class TranscriptScrollView: NSScrollView {
     var didResizeViewport: (() -> Void)?
     /// The reader is about to scroll: a wheel, or a key in a view of the transcript.
     var onReaderScroll: (() -> Void)?
-    /// The two writers of the clip view that are neither the table nor a reader, said while they
-    /// write so a move can be told from one nobody made. See `Coordinator.noteClipMove`.
+    /// The writer of the clip view that is neither the table nor a reader, said while it writes so
+    /// a move can be told from one nobody made. See `Coordinator.noteClipMove`.
     private(set) var isResizingViewport = false
-    var isFollowerPutting = false
 
     override func scrollWheel(with event: NSEvent) {
         // Some mice never send live-scroll notifications. Claim the gesture before AppKit moves
@@ -261,11 +257,11 @@ struct TranscriptTable: NSViewRepresentable {
     /// `NSScrollView` posts `willStartLiveScroll` and `didEndLiveScroll` for user-initiated
     /// scrolling only, so this app's own movement is silent here.
     let onLiveScrollChange: @MainActor (Bool) -> Void
-    /// Give smooth following ownership before the table changes the document's height.
-    var onContentWillChange: (@MainActor () -> Void)?
-    /// Whether the follower is travelling to the end it owns, which the table then leaves to it. A
-    /// follower that has let the end go no longer holds it, and the table pins the end itself.
-    var followerHoldsEnd: (@MainActor () -> Bool)?
+    /// Whether content arriving at the end may be travelled to rather than pinned: Reduce Motion,
+    /// and a window and a column in front. See `TranscriptLiveEndFollower.travelsNow`.
+    var travelsToEnd: (@MainActor () -> Bool)?
+    /// A travel to the end has begun, so its clock has to run. See `TranscriptLiveEndFollower.wake`.
+    var onTravel: (@MainActor () -> Void)?
     /// Where a passage selected in these rows is quoted. See `TranscriptTableView.quoteSelection`.
     var quoteSelection: (@MainActor (String) -> Void)?
 
@@ -336,8 +332,8 @@ struct TranscriptTable: NSViewRepresentable {
         coordinator.onGeometry = onGeometryChange
         coordinator.onSettled = onSettled
         coordinator.onLiveScrollChange = onLiveScrollChange
-        coordinator.onContentWillChange = onContentWillChange
-        coordinator.followerHoldsEnd = followerHoldsEnd
+        coordinator.travelsToEnd = travelsToEnd
+        coordinator.onTravel = onTravel
         coordinator.includesLiveEnd = includesLiveEnd
         (coordinator.tableView as? TranscriptTableView)?.quoteSelection = quoteSelection
         (coordinator.tableView as? TranscriptTableView)?.session = session
@@ -371,8 +367,8 @@ struct TranscriptTable: NSViewRepresentable {
         var onGeometry: (@MainActor (TranscriptTableGeometry) -> Void)?
         var onSettled: (@MainActor () -> Void)?
         var onLiveScrollChange: (@MainActor (Bool) -> Void)?
-        var onContentWillChange: (@MainActor () -> Void)?
-        var followerHoldsEnd: (@MainActor () -> Bool)?
+        var travelsToEnd: (@MainActor () -> Bool)?
+        var onTravel: (@MainActor () -> Void)?
 
         weak var tableView: NSTableView?
         weak var scrollView: NSScrollView?
@@ -488,8 +484,10 @@ struct TranscriptTable: NSViewRepresentable {
         /// or the end of can be noticed to have stopped. See `liveScrolled`.
         private var lastLiveScroll: CFTimeInterval = 0
         private var quietWork: Task<Void, Never>?
-        /// Whether the follower is driving. See `TranscriptTableController.followerTookOver`.
-        private var isFollowerDriving = false
+        /// Where the last `reconcile` left the document, and the row at the top of the pane, which
+        /// is how content arriving below the reader is told from rows moving above. See
+        /// `TranscriptFollow.arrivedBelow`.
+        private var travelBaseline: TravelBaseline?
         /// Rows whose next height change is a fold the reader just clicked, and may therefore be
         /// animated. Consumed by the pass that applies it. See `willUnfold`.
         private var pendingUnfolds: Set<TranscriptEntryID> = []
@@ -679,11 +677,6 @@ struct TranscriptTable: NSViewRepresentable {
             // screen, so its children are not followed to the end. See `keepClicked`.
             let followsEnd = holdsEnd
 
-            if !changesFoldRows, !remeasured, !environmentMoved, holdView?.isHolding != true,
-               followsEnd || isFollowerDriving {
-                onContentWillChange?()
-            }
-
             if case .shrank(let head, let tail) = change {
                 for offset in head { index[ids[offset]] = nil }
                 for offset in tail { index[ids[offset]] = nil }
@@ -710,7 +703,7 @@ struct TranscriptTable: NSViewRepresentable {
             if change.movesRows { lastRowChange = RowChange(change: change, at: CACurrentMediaTime()) }
             // New live rows must enter at their measured height. An estimate followed by a
             // correction gave the scroll animation two different destinations during one send.
-            if followsEnd || isFollowerDriving, case .rows(.grew(let head, let tail)) = plan {
+            if followsEnd, case .rows(.grew(let head, let tail)) = plan {
                 let inserted = IndexSet(integersIn: head).union(IndexSet(integersIn: tail))
                 measureExactly(inserted.intersection(IndexSet(integersIn: max(0, entries.count - 32)..<entries.count)))
             }
@@ -1053,7 +1046,6 @@ struct TranscriptTable: NSViewRepresentable {
                 let rows = IndexSet(owed.compactMap(rowOf))
                 guard !rows.isEmpty else { return }
                 readPlaceUnderHand()
-                if holdsEnd || isFollowerDriving { onContentWillChange?() }
                 noteHeights(rows)
                 // **The row being corrected is usually above the reader**, and every correction
                 // moves everything below it: without the place the text slides under the eye on the
@@ -1319,12 +1311,18 @@ struct TranscriptTable: NSViewRepresentable {
                     PaneLayoutTiming.record("transcript.reconcile", CACurrentMediaTime() - started)
                 }
             }
-            // Afterwards, so that a height its own measuring changes is not owed to it again.
-            defer { reconcileIsOwed = false }
-            let writable = place.isWritable(
-                underHand: isLiveScrolling, followerHoldsEnd: followerHoldsEnd?() ?? false
-            )
-            guard writable, let scrollView else { return }
+            // Afterwards, so that a height its own measuring changes is not owed to it again, and
+            // nor is it an arrival: `putEnd` measures the last screen, which moves the end.
+            defer {
+                reconcileIsOwed = false
+                noteTravelBaseline()
+            }
+            let arrived = arrivedSinceBaseline()
+            guard place.isWritable(underHand: isLiveScrolling), let scrollView else { return }
+            if arrived > 0, travelMayOpen {
+                place.apply(.grew(by: Double(arrived)))
+                if place.isTravelling { onTravel?() }
+            }
             if holdsEnd, measuringEnd { return putEnd() }
             guard let origin = place.origin(in: placeGeometry) else { return }
             put(CGFloat(origin), in: scrollView)
@@ -1341,6 +1339,68 @@ struct TranscriptTable: NSViewRepresentable {
         /// Whether the reader's place is the end. Readable through the controller, because the pane
         /// writes down whether the reader was at the live end.
         fileprivate var holdsEnd: Bool { place.place == .end }
+
+        fileprivate var isTravelling: Bool { place.isTravelling }
+
+        // MARK: Travelling to the end
+
+        private struct TravelBaseline {
+            var document: CGFloat
+            var width: CGFloat
+            var line: TranscriptEntryID?
+            var lineTop: CGFloat
+        }
+
+        /// Content arriving under a reader at the end is travelled to only in a pane on screen and
+        /// in front: nothing is arriving in front of anybody while a conversation is being shown.
+        private var travelMayOpen: Bool {
+            holdsEnd && !landingIsOwed && !revealIsOwed && holdView?.isHolding != true
+                && travelsToEnd?() == true
+        }
+
+        /// What landed below the top of the pane since the last `reconcile`, in points. A width
+        /// change rewraps every row and is no arrival.
+        private func arrivedSinceBaseline() -> CGFloat {
+            guard let baseline = travelBaseline, let tableView, let scrollView,
+                  scrollView.contentView.bounds.width == baseline.width else { return 0 }
+            let document = scrollView.documentView?.frame.height ?? 0
+            let lineMoved = baseline.line.flatMap { index[$0] }.map { tableView.rect(ofRow: $0).minY - baseline.lineTop }
+            return CGFloat(TranscriptFollow.arrivedBelow(
+                documentGrew: Double(document - baseline.document), lineMoved: lineMoved.map(Double.init)
+            ))
+        }
+
+        private func noteTravelBaseline() {
+            guard let tableView, let scrollView, let document = scrollView.documentView else {
+                travelBaseline = nil
+                return
+            }
+            let line = topmostEntry
+            let lineTop = line.flatMap { index[$0] }.map { tableView.rect(ofRow: $0).minY } ?? 0
+            travelBaseline = TravelBaseline(
+                document: document.frame.height, width: scrollView.contentView.bounds.width,
+                line: line, lineTop: lineTop
+            )
+        }
+
+        /// One frame of the travel. Under the hand, or inside a height note or this file's own
+        /// write, the frame waits: closed in state with nothing written, the trail would be a jump
+        /// when the hand let go.
+        func advanceTravel(by elapsed: Double) -> Bool {
+            guard place.isTravelling else { return false }
+            guard !isLiveScrolling, !isNotingHeights, !isPutting else { return true }
+            place.apply(.frame(elapsed: elapsed))
+            reconcile(measuringEnd: false)
+            return place.isTravelling
+        }
+
+        /// The clock has stopped, so the travel is over: a trail with nothing to close it is a view
+        /// left short of the end for good.
+        func settleTravel() {
+            guard place.isTravelling else { return }
+            place.apply(.navigated(.end))
+            reconcile()
+        }
 
         // MARK: Scrolling
 
@@ -1410,13 +1470,11 @@ struct TranscriptTable: NSViewRepresentable {
         // MARK: The end, and holding it
 
         func goToEnd() {
-            // Nothing pins the view while the reader has hold of it. The follower asks for its
-            // hold back the moment it is paused, which is the moment the reader grabbed the view,
-            // and obeying that would be this file yanking somebody down as they scroll away.
+            // Nothing pins the view while the reader has hold of it: that would be this file
+            // yanking somebody down as they scroll away.
             guard !isLiveScrolling else { return }
-            // While the follower travels to the end, the end is its to draw: see `reconcile`. The
-            // content it is aimed at may not be laid out yet, a window just moved to the tail or a
-            // bubble drawn on the frame Return was pressed: the layout that changes the end
+            // The content it is aimed at may not be laid out yet, a window just moved to the tail
+            // or a bubble drawn on the frame Return was pressed: the layout that changes the end
             // resolves it again. See `reconcileIsOwed`.
             navigate(to: .end)
         }
@@ -1427,20 +1485,6 @@ struct TranscriptTable: NSViewRepresentable {
             place.apply(.navigated(standing))
             let session = shownSession?.rawValue ?? "-"
             Log.transcript.notice("end released in \(session, privacy: .public) by \(caller, privacy: .public)")
-        }
-
-        /// The gap is the follower's when the reader's place is the end, however far a response has
-        /// already carried the end below the view.
-        func followerTookOver() -> Bool {
-            isFollowerDriving = true
-            return holdsEnd
-        }
-
-        /// The follower has put the view down, wherever it left it, so the place is written again:
-        /// the end, when the follower let it go without the reader having moved.
-        func followerHandedBack() {
-            isFollowerDriving = false
-            reconcile()
         }
 
         private func putEnd() {
@@ -1472,7 +1516,7 @@ struct TranscriptTable: NSViewRepresentable {
             }
             // The only number that means the end. A row being *visible* is not it: the last row of
             // a transcript is often taller than the pane. See `NSScrollView.endOffset`.
-            put(scrollView.endOffset, in: scrollView)
+            put(scrollView.endOffset - CGFloat(place.trail), in: scrollView)
         }
 
         func scroll(to entryID: TranscriptEntryID, anchor: UnitPoint) {
@@ -1589,7 +1633,7 @@ struct TranscriptTable: NSViewRepresentable {
             let thrown = logJumpUp(from: from, clip: clip, document: document)
             guard unexplained, let unsaid = moveBudget.spend(at: now) else { return }
             let session = shownSession?.rawValue ?? "-"
-            let state = "holding the end: \(holdsEnd), follower driving: \(isFollowerDriving), "
+            let state = "holding the end: \(holdsEnd), trail: \(place.trail), "
                 + "held: \(holdView?.isHolding == true)"
             let evidence = moveEvidence()
             Log.transcript.notice("""
@@ -1605,7 +1649,6 @@ struct TranscriptTable: NSViewRepresentable {
             var writers: TranscriptClipMove.Writers = []
             let scroll = scrollView as? TranscriptScrollView
             if isPutting { writers.insert(.table) }
-            if scroll?.isFollowerPutting == true { writers.insert(.follower) }
             if (tableView as? TranscriptTableView)?.isResizingDocument == true { writers.insert(.documentResize) }
             // The table being told heights moves rows under the clip view outside its frame change too.
             if isNotingHeights || isApplyingWarmHeights || isChangingRows { writers.insert(.documentResize) }
@@ -1674,7 +1717,6 @@ struct TranscriptTable: NSViewRepresentable {
         /// Somebody is taking the view somewhere that is not the end, so the follower's claim on it
         /// comes down and the place is where the view stands until they name another.
         private func aimingElsewhere() {
-            isFollowerDriving = false
             releaseEnd()
         }
 
@@ -1852,10 +1894,8 @@ struct TranscriptTable: NSViewRepresentable {
         /// At once, inside the move's own notification, rather than at the next layout: AppKit draws
         /// in between, and an inspector opening showed a row's text view's 18pt scroll for a frame.
         private func putPlaceBack() {
-            let writable = place.isWritable(
-                underHand: isLiveScrolling, followerHoldsEnd: followerHoldsEnd?() ?? false
-            )
-            guard writable, let scrollView, let origin = place.origin(in: placeGeometry) else { return }
+            guard place.isWritable(underHand: isLiveScrolling), let scrollView,
+                  let origin = place.origin(in: placeGeometry) else { return }
             put(CGFloat(origin), in: scrollView)
         }
 
@@ -2296,6 +2336,7 @@ struct TranscriptTable: NSViewRepresentable {
             // Entry ids repeat across conversations, so a row named in the one being left would be
             // found in this one.
             place = TranscriptScrollState()
+            travelBaseline = nil
             landingIsOwed = false
             reconcileIsOwed = false
             revealIsOwed = false

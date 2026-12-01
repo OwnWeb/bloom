@@ -90,10 +90,10 @@ public struct TranscriptScrollState: Equatable, Sendable {
     }
 
     /// Whether the table may write this place now. The end is the hand's while it holds the view,
-    /// the rubber band included, and the follower's while it travels there. A row is written under
-    /// the hand too, or the text slides as the rows above it are measured.
-    public func isWritable(underHand: Bool, followerHoldsEnd: Bool) -> Bool {
-        place != .end || (!underHand && !followerHoldsEnd)
+    /// the rubber band included. A row is written under the hand too, or the text slides as the
+    /// rows above it are measured.
+    public func isWritable(underHand: Bool) -> Bool {
+        place != .end || !underHand
     }
 
     /// The clip view origin this place resolves to, or nil when nothing should be written: a pane

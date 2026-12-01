@@ -374,4 +374,15 @@ struct TranscriptFollowTests {
         #expect(TranscriptFollow.trail(gap: 10, grew: 0) == 10)
         #expect(TranscriptFollow.trail(gap: 60, grew: 60) == TranscriptFollow.takeBack)
     }
+
+    @Test("only what lands below the reader's last line is an arrival")
+    func arrivalBelowTheLine() {
+        #expect(TranscriptFollow.arrivedBelow(documentGrew: 60, lineMoved: 0) == 60)
+        // History put back above the tail moves that line by everything it added.
+        #expect(TranscriptFollow.arrivedBelow(documentGrew: 2_266, lineMoved: 2_266) == 0)
+        // A row above remeasured while a row lands below: only the row below is travelled.
+        #expect(TranscriptFollow.arrivedBelow(documentGrew: 90, lineMoved: 30) == 60)
+        #expect(TranscriptFollow.arrivedBelow(documentGrew: 40, lineMoved: nil) == 0)
+        #expect(TranscriptFollow.arrivedBelow(documentGrew: -40, lineMoved: 0) == 0)
+    }
 }
