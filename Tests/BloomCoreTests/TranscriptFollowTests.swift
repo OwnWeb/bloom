@@ -4,48 +4,7 @@ import Foundation
 
 @Suite("Following the live end")
 struct TranscriptFollowTests {
-    // MARK: - Who this is allowed to move
-
-    /// The whole safety of the mechanism. A reader further from the end than the pill's own
-    /// threshold is reading something, and nothing here may touch them however much arrives.
-    @Test("a reader who has scrolled up is never moved")
-    func leavesAReaderAlone() {
-        let end = 10_000.0
-        for gap in [ScrollEnd.threshold + 1, 200, 3_000, 9_000] {
-            let move = TranscriptFollow.step(
-                offset: end - gap, end: end, frame: 1 / 60, ownsGap: false
-            )
-            #expect(move == .rest)
-        }
-    }
-
-    @Test("a reader who has scrolled up keeps their place when content lands")
-    func doesNotTakeBackFromAReader() {
-        let offset = TranscriptFollow.start(offset: 5_000, end: 10_000, grew: 60, ownsGap: false)
-        #expect(offset == 5_000)
-    }
-
-    @Test("a view already at the end has nothing to do")
-    func restsAtTheEnd() {
-        #expect(TranscriptFollow.step(offset: 10_000, end: 10_000, frame: 1 / 60, ownsGap: false) == .rest)
-        #expect(TranscriptFollow.step(offset: 9_999.8, end: 10_000, frame: 1 / 60, ownsGap: false) == .rest)
-    }
-
-    /// A row folding up, or a streamed block replaced by a shorter stored one. There is nothing
-    /// to watch about travelling backwards.
-    @Test("content that shrinks under the view is put right at once")
-    func snapsBackFromBeyondTheEnd() {
-        let move = TranscriptFollow.step(
-            offset: 10_400, end: 10_000, frame: 1 / 60, ownsGap: false
-        )
-        #expect(move == .settle(10_000))
-    }
-
-    @Test("a pane with nothing to scroll is left alone")
-    func nothingToScroll() {
-        #expect(TranscriptFollow.step(offset: 0, end: 0, frame: 1 / 60, ownsGap: false) == .rest)
-        #expect(TranscriptFollow.start(offset: 0, end: 0, grew: 60, ownsGap: false) == 0)
-    }
+    private static let frame = 1.0 / 120
 
     /// Dropped rather than slowed, like every other movement in this app. What is left is the
     /// instant pin the transcript has always had, which is a whole answer rather than a degraded
@@ -56,28 +15,54 @@ struct TranscriptFollowTests {
         #expect(!TranscriptFollow.travels(reduceMotion: true))
     }
 
-    // MARK: - Where the travel starts
+    // MARK: - What arrives
+
+    @Test("only what lands below the top of the pane is an arrival")
+    func arrivalBelowTheLine() {
+        #expect(TranscriptFollow.arrivedBelow(documentGrew: 60, lineMoved: 0) == 60)
+        // History put back above the tail moves that row by everything it added.
+        #expect(TranscriptFollow.arrivedBelow(documentGrew: 2_266, lineMoved: 2_266) == 0)
+        // A row above remeasured while a row lands below: only the row below is travelled.
+        #expect(TranscriptFollow.arrivedBelow(documentGrew: 90, lineMoved: 30) == 60)
+        #expect(TranscriptFollow.arrivedBelow(documentGrew: 40, lineMoved: nil) == 0)
+        #expect(TranscriptFollow.arrivedBelow(documentGrew: -40, lineMoved: 0) == 0)
+    }
 
     @Test("a message and activity line travel their full height without an initial jump")
     func sendsDoNotSkipTheFirstPartOfTheirTravel() {
-        #expect(TranscriptFollow.start(offset: 700, end: 784, grew: 84, ownsGap: true) == 700)
+        #expect(TranscriptFollow.trail(gap: 0, grew: 84) == 84)
     }
 
-    @Test("a height correction never replays an arrival backwards")
-    func doesNotRewindPinnedContent() {
-        for ownsGap in [false, true] {
-            for growth in [22.0, 64, 4_000] {
-                #expect(TranscriptFollow.start(offset: 10_000, end: 10_000, grew: growth, ownsGap: ownsGap) == 10_000)
-            }
-        }
+    @Test("nothing arriving is nothing to travel")
+    func noGrowthNoTrail() {
+        #expect(TranscriptFollow.trail(gap: 0, grew: 0) == 0)
+        #expect(TranscriptFollow.trail(gap: 10, grew: -30) == 10)
+    }
+
+    /// The coalescing rule, and the reason this is an approach rather than an animation with a
+    /// length: a second arrival mid travel moves the target and leaves the travel alone.
+    @Test("an arrival mid travel adds to the travel rather than starting it again")
+    func doesNotRestartMidTravel() {
+        #expect(TranscriptFollow.trail(gap: 40, grew: 22) == 62)
     }
 
     /// A tool result unfolding, or a long answer landing whole. Travelling all of that would be a
     /// tour of what just arrived rather than a settle onto it.
     @Test("a tall arrival is capped rather than travelled in full")
     func capsTheTakeBack() {
-        let offset = TranscriptFollow.start(offset: 6_000, end: 10_000, grew: 4_000, ownsGap: true)
-        #expect(offset == 10_000 - TranscriptFollow.takeBack)
+        #expect(TranscriptFollow.trail(gap: 0, grew: 4_000) == TranscriptFollow.takeBack)
+        #expect(TranscriptFollow.trail(gap: 60, grew: 60) == TranscriptFollow.takeBack)
+    }
+
+    /// Enough arrivals in a row would otherwise put the view further from the end than the travel
+    /// was ever willing to go.
+    @Test("arrivals mid travel cannot open the travel past the take-back")
+    func arrivalsAreCapped() {
+        var gap = 40.0
+        for _ in 0..<20 {
+            gap = TranscriptFollow.trail(gap: gap, grew: 400)
+            #expect(gap <= TranscriptFollow.takeBack)
+        }
     }
 
     /// The pill is drawn from a measurement that can be a frame stale, so a full take-back has to
@@ -85,47 +70,31 @@ struct TranscriptFollowTests {
     @Test("a full take-back still counts as being at the end")
     func takeBackStaysBelowTheThreshold() {
         let end = 10_000.0
-        let offset = TranscriptFollow.start(offset: end - 5_000, end: end, grew: 5_000, ownsGap: true)
-        #expect(
-            ScrollEnd.isAtEnd(contentHeight: end + 700, viewportHeight: 700, offset: offset)
-        )
-    }
-
-    @Test("nothing arriving is nothing to take back")
-    func noGrowthNoTakeBack() {
-        #expect(TranscriptFollow.start(offset: 10_000, end: 10_000, grew: 0, ownsGap: false) == 10_000)
-    }
-
-    /// The coalescing rule, and the reason this is an approach rather than an animation with a
-    /// length: a second arrival mid travel moves the target and leaves the travel alone.
-    @Test("an arrival mid travel does not start the travel again")
-    func doesNotRestartMidTravel() {
-        let end = 10_000.0
-        let midTravel = end - 40
-        #expect(TranscriptFollow.start(offset: midTravel, end: end, grew: 22, ownsGap: false) == midTravel)
+        #expect(ScrollEnd.isAtEnd(
+            contentHeight: end + 700, viewportHeight: 700, offset: end - TranscriptFollow.takeBack
+        ))
     }
 
     // MARK: - The travel itself
 
+    @Test("a view already at the end has nothing to close")
+    func restsAtTheEnd() {
+        #expect(TranscriptFollow.closing(gap: 0, frame: Self.frame) == 0)
+        #expect(TranscriptFollow.closing(gap: 0.2, frame: Self.frame) == 0)
+    }
+
     @Test("the gap closes, monotonically, and arrives")
     func closesTheGap() {
-        var offset = 10_000 - TranscriptFollow.takeBack
-        let end = 10_000.0
+        var gap = TranscriptFollow.takeBack
         var frames = 0
-        var last = offset
-
-        while frames < 240 {
-            guard case .settle(let next) = TranscriptFollow.step(
-                offset: offset, end: end, frame: 1 / 120, ownsGap: false
-            ) else { break }
-            #expect(next > last || next == end)
-            last = next
-            offset = next
+        while gap > 0, frames < 240 {
+            let next = TranscriptFollow.closing(gap: gap, frame: Self.frame)
+            #expect(next < gap)
+            #expect(next == 0 || next > TranscriptFollow.arrived)
+            gap = next
             frames += 1
-            if offset == end { break }
         }
-
-        #expect(offset == end)
+        #expect(gap == 0)
         // A quarter of a second at 120Hz is thirty frames, and this is the same quarter of a
         // second the jump pill's travel takes. Generous on both sides: what is being held down is
         // that it is neither instant nor an effect.
@@ -137,36 +106,20 @@ struct TranscriptFollowTests {
     /// read as a settle rather than as a slide.
     @Test("most of the distance goes in the first third")
     func frontLoaded() {
-        let end = 10_000.0
-        var offset = end - TranscriptFollow.takeBack
+        var gap = TranscriptFollow.takeBack
         // A twelfth of a second, which is a third of the quarter second the whole travel takes.
-        for _ in 0..<10 {
-            guard case .settle(let next) = TranscriptFollow.step(
-                offset: offset, end: end, frame: 1 / 120, ownsGap: false
-            ) else { break }
-            offset = next
-        }
-        let covered = (offset - (end - TranscriptFollow.takeBack)) / TranscriptFollow.takeBack
-        #expect(covered > 0.5)
+        for _ in 0..<10 { gap = TranscriptFollow.closing(gap: gap, frame: Self.frame) }
+        #expect((TranscriptFollow.takeBack - gap) / TranscriptFollow.takeBack > 0.5)
     }
 
     /// A display link starved by a layout pass over a long transcript hands back the whole gap
     /// since the last frame. Integrating that literally is the teleport this exists to replace.
     @Test("a late frame is not a licence to teleport")
     func clampsALateFrame() {
-        let end = 10_000.0
-        let offset = end - TranscriptFollow.takeBack
-        guard case .settle(let next) = TranscriptFollow.step(
-            offset: offset, end: end, frame: 4, ownsGap: false
-        ) else {
-            Issue.record("a late frame should still move the view")
-            return
-        }
-        let sameAsAnOrdinaryLongFrame = TranscriptFollow.step(
-            offset: offset, end: end, frame: TranscriptFollow.longestFrame, ownsGap: false
-        )
-        #expect(sameAsAnOrdinaryLongFrame == .settle(next))
-        #expect(next < end)
+        let late = TranscriptFollow.closing(gap: TranscriptFollow.takeBack, frame: 4)
+        let ordinary = TranscriptFollow.closing(gap: TranscriptFollow.takeBack, frame: TranscriptFollow.longestFrame)
+        #expect(late == ordinary)
+        #expect(late > 0)
     }
 
     /// The offset goes to a clip view whose origin is snapped to the backing store, so a step
@@ -175,40 +128,22 @@ struct TranscriptFollowTests {
     /// there. Every step from here to the end has to be worth at least a pixel.
     @Test("the last point closes rather than halving forever")
     func closesTheLastPoint() {
-        let end = 10_000.0
-        var offset = end - 1.5
+        var gap = 1.5
         var steps = 0
-
-        while steps < 10 {
-            guard case .settle(let next) = TranscriptFollow.step(
-                offset: offset, end: end, frame: 1 / 120, ownsGap: false
-            ) else { break }
-            #expect(next - offset >= min(end - offset, TranscriptFollow.smallestStep) - 0.000_1)
-            offset = next
+        while gap > 0, steps < 10 {
+            let next = TranscriptFollow.closing(gap: gap, frame: Self.frame)
+            #expect(gap - next >= min(gap, TranscriptFollow.smallestStep) - 0.000_1)
+            gap = next
             steps += 1
-            if offset == end { break }
         }
-
-        #expect(offset == end)
+        #expect(gap == 0)
         #expect(steps <= 2)
     }
 
-    @Test("a step never carries the view past the end")
-    func neverOvershoots() {
-        let end = 10_000.0
-        for gap in stride(from: 0.6, through: TranscriptFollow.takeBack, by: 0.3) {
-            guard case .settle(let next) = TranscriptFollow.step(
-                offset: end - gap, end: end, frame: 1 / 120, ownsGap: false
-            ) else { continue }
-            #expect(next <= end)
-        }
-    }
-
-    @Test("a frame of no time at all moves nothing")
+    @Test("a frame of no time at all closes nothing")
     func zeroFrame() {
-        let end = 10_000.0
-        #expect(TranscriptFollow.step(offset: end - 40, end: end, frame: 0, ownsGap: false) == .rest)
-        #expect(TranscriptFollow.step(offset: end - 40, end: end, frame: -1, ownsGap: false) == .rest)
+        #expect(TranscriptFollow.closing(gap: 40, frame: 0) == 40)
+        #expect(TranscriptFollow.closing(gap: 40, frame: -1) == 40)
     }
 
     /// The lag a steadily growing tail settles at is `rate * timeConstant`, and it has to stay
@@ -216,173 +151,32 @@ struct TranscriptFollowTests {
     /// the reader to where they already are.
     @Test("a streaming tail is followed without ever looking scrolled away")
     func steadyGrowthStaysAtTheEnd() {
-        var end = 10_000.0
-        var offset = end
-        let frame = 1.0 / 120
+        let end = 10_000.0
+        var gap = 0.0
         // Six hundred points a second is faster than any agent prints: about a line of prose
         // every thirty milliseconds.
         let rate = 600.0
-
         for _ in 0..<600 {
-            let grew = rate * frame
-            end += grew
-            offset = TranscriptFollow.start(offset: offset, end: end, grew: grew, ownsGap: true)
-            if case .settle(let next) = TranscriptFollow.step(offset: offset, end: end, frame: frame, ownsGap: true) {
-                offset = next
-            }
-            #expect(
-                ScrollEnd.isAtEnd(contentHeight: end + 700, viewportHeight: 700, offset: offset)
-            )
+            gap = TranscriptFollow.trail(gap: gap, grew: rate * Self.frame)
+            gap = TranscriptFollow.closing(gap: gap, frame: Self.frame)
+            #expect(ScrollEnd.isAtEnd(contentHeight: end + 700, viewportHeight: 700, offset: end - gap))
         }
-
         // And it is genuinely following rather than sitting still: the lag settles at about
         // `rate * timeConstant` and never runs away.
-        #expect(end - offset < TranscriptFollow.takeBack)
+        #expect(gap > 0)
+        #expect(gap < TranscriptFollow.takeBack)
     }
 
-    // MARK: - Whose gap it is
-
-    /// **The stranding, which is the "it stops following half way through a turn" report.** A
-    /// stored row replacing the tail with a taller block, or one starved display link frame, opens
-    /// more than the pill's threshold in a single step while the view is mid travel. The distance
-    /// alone said "somebody is reading up there" and the following gave up for the rest of the
-    /// turn.
-    @Test("a gap this object opened itself is caught up rather than given up")
-    func recoversItsOwnGap() {
-        let end = 10_000.0
-        let stranded = end - 300
-        #expect(
-            TranscriptFollow.step(offset: stranded, end: end, frame: 1 / 120, ownsGap: false)
-                == .rest
-        )
-        #expect(
-            TranscriptFollow.step(offset: stranded, end: end, frame: 1 / 120, ownsGap: true)
-                == .settle(end - TranscriptFollow.takeBack)
-        )
-    }
-
-    /// And what is left after the jump is a travel rather than an arrival, so the catching up is
+    /// **The stranding, which was the "it stops following half way through a turn" report.** A
+    /// stored row replacing the tail with a taller block, or one starved frame, opens more than
+    /// the pill's threshold in a single step. That is caught up, a take-back short so the rest is
     /// still something the eye can follow.
-    @Test("catching up lands a take-back short, and travels the rest")
+    @Test("a travel fallen behind is caught up to a take-back, then travelled")
     func catchingUpLeavesATravel() {
-        let end = 10_000.0
-        guard case .settle(let jumped) = TranscriptFollow.step(
-            offset: end - 4_000, end: end, frame: 1 / 120, ownsGap: true
-        ) else {
-            Issue.record("a gap of its own should be caught up")
-            return
-        }
-        #expect(jumped < end)
-        #expect(end - jumped == TranscriptFollow.takeBack)
-        guard case .settle(let next) = TranscriptFollow.step(
-            offset: jumped, end: end, frame: 1 / 120, ownsGap: true
-        ) else {
-            Issue.record("and then travelled")
-            return
-        }
-        #expect(next > jumped)
-        #expect(next < end)
-    }
-
-    /// The other half of the fix, and the one that stops the gap opening in the first place: an
-    /// arrival mid travel adds its own height to a gap that is already open, and enough of them in
-    /// a row put the view further from the end than the travel was ever willing to go.
-    @Test("arrivals mid travel cannot open the gap past the take-back")
-    func ownedGrowthIsCapped() {
-        var end = 10_000.0
-        var offset = end - 40
-        for _ in 0..<20 {
-            let grew = 400.0
-            end += grew
-            offset = TranscriptFollow.start(offset: offset, end: end, grew: grew, ownsGap: true)
-            #expect(end - offset <= TranscriptFollow.takeBack)
-        }
-    }
-
-    /// Below the cap the arithmetic hands back the offset it was given, which is the coalescing
-    /// rule unchanged: a second arrival mid travel moves the target and leaves the travel alone.
-    @Test("an owned arrival under the cap moves nothing")
-    func ownedGrowthUnderTheCapIsANoOp() {
-        let grew = 22.0
-        let offset = 9_960.0
-        // The end is read after the growth, which is what the display link does: the document is
-        // measured, and what it grew by is the difference from the last frame.
-        let end = 10_000.0 + grew
-        #expect(TranscriptFollow.start(offset: offset, end: end, grew: grew, ownsGap: true) == offset)
-    }
-
-    /// A reader who has scrolled up is still nobody's business, and owning the last gap is not a
-    /// licence: the caller stops owning it the moment anything else moves the view.
-    @Test("a reader who has scrolled up is left alone whatever arrives")
-    func aReaderIsStillLeftAlone() {
-        #expect(TranscriptFollow.start(offset: 5_000, end: 10_000, grew: 400, ownsGap: false) == 5_000)
-        #expect(
-            TranscriptFollow.step(offset: 5_000, end: 10_000, frame: 1 / 120, ownsGap: false)
-                == .rest
-        )
-    }
-
-    /// Seen in the owner's log: the follower took the end over a pane of no height, kept that
-    /// origin as its mark, and read the first laid out frame as a reader scrolling up.
-    @Test("following started in a pane not laid out yet has no mark to lose the end against")
-    func noMarkBeforeLayout() {
-        #expect(TranscriptFollow.mark(origin: 16_586, viewportHeight: 0) == nil)
-        #expect(TranscriptFollow.mark(origin: 16_586, viewportHeight: 1_238) == 16_586)
-    }
-
-    @Test("a point of rounding is not a reader scrolling up, a wheel notch is")
-    func roundingIsNotAReader() {
-        #expect(!TranscriptFollow.readerMovedUp(offset: 24_142.5, mark: 24_143.5))
-        #expect(TranscriptFollow.readerMovedUp(offset: 24_100, mark: 24_143.5))
-    }
-
-    @Test("a view moved up by a row folding above is not a reader scrolling up")
-    func foldingAboveIsNotAReader() {
-        #expect(!TranscriptFollow.readerMovedUp(offset: 6_911, mark: 7_361, shrunk: 450))
-        #expect(TranscriptFollow.readerMovedUp(offset: 6_911, mark: 7_361, shrunk: 0))
-        #expect(TranscriptFollow.readerMovedUp(offset: 6_811, mark: 7_361, shrunk: 450))
-    }
-
-    @Test("a fold spent on one move is not credited to the next")
-    func shrinkIsSpent() {
-        #expect(TranscriptFollow.shrinkLeft(offset: 7_161, mark: 7_361, shrunk: 450) == 250)
-        #expect(TranscriptFollow.shrinkLeft(offset: 6_911, mark: 7_361, shrunk: 450) == 0)
-    }
-
-    @Test("closing a gap never overshoots the end and spends the last half point at once")
-    func closingNeverOvershoots() {
-        var gap = TranscriptFollow.takeBack
-        var steps = 0
-        while gap > 0, steps < 1_000 {
-            let next = TranscriptFollow.closing(gap: gap, frame: 1.0 / 120)
-            #expect(next < gap)
-            #expect(next == 0 || next > TranscriptFollow.arrived)
-            gap = next
-            steps += 1
-        }
-        #expect(gap == 0)
-    }
-
-    @Test("a gap past the threshold is jumped to the take-back, never abandoned")
-    func closingFallenBehind() {
-        #expect(TranscriptFollow.closing(gap: 400, frame: 1.0 / 120) == TranscriptFollow.takeBack)
-    }
-
-    @Test("an arrival adds to the trail up to the threshold and is capped past it")
-    func trailOfAnArrival() {
-        #expect(TranscriptFollow.trail(gap: 10, grew: 28) == 38)
-        #expect(TranscriptFollow.trail(gap: 10, grew: 0) == 10)
-        #expect(TranscriptFollow.trail(gap: 60, grew: 60) == TranscriptFollow.takeBack)
-    }
-
-    @Test("only what lands below the reader's last line is an arrival")
-    func arrivalBelowTheLine() {
-        #expect(TranscriptFollow.arrivedBelow(documentGrew: 60, lineMoved: 0) == 60)
-        // History put back above the tail moves that line by everything it added.
-        #expect(TranscriptFollow.arrivedBelow(documentGrew: 2_266, lineMoved: 2_266) == 0)
-        // A row above remeasured while a row lands below: only the row below is travelled.
-        #expect(TranscriptFollow.arrivedBelow(documentGrew: 90, lineMoved: 30) == 60)
-        #expect(TranscriptFollow.arrivedBelow(documentGrew: 40, lineMoved: nil) == 0)
-        #expect(TranscriptFollow.arrivedBelow(documentGrew: -40, lineMoved: 0) == 0)
+        let jumped = TranscriptFollow.closing(gap: 4_000, frame: Self.frame)
+        #expect(jumped == TranscriptFollow.takeBack)
+        let next = TranscriptFollow.closing(gap: jumped, frame: Self.frame)
+        #expect(next < jumped)
+        #expect(next > 0)
     }
 }
