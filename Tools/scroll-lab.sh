@@ -8,6 +8,7 @@
 #       --repeat <n>                           default 3, interleaved so every build sees the same machine
 #       --sizes <WxH,...>                      default 1440x900,1100x800
 #       --scenarios <name,...>                 default all; see `plan` in Tools/scroll-lab.py
+#       --follow                               with the live end follower running, judged as such
 #       --out <dir>
 #   ./Tools/scroll-lab.sh report <dir>         reads the traces of an earlier run again
 #   ./Tools/scroll-lab.sh stream [options]     StreamProbe in the lab's release builds, on its corpus:
@@ -32,6 +33,11 @@
 # identifier of its own, so no run wipes the preferences of another; builds of one commit queue
 # behind a lock. Frame timings from parallel runs share the machine, so compare builds inside one run.
 #
+# **The follower never runs in a window nobody sees**, because it waits for an active window and the
+# lab's never is. `--follow` says it is: `inject` makes `TranscriptWindowActivitySignal` read
+# `--scroll-lab-follow` as well, in every revision, since an environment value set above `RootView`
+# stops at the split's own hosting view. Nothing is activated and nothing takes focus.
+#
 # Builds compile with `nice` and one at a time: this Mac is somebody's workstation. Set
 # SCROLL_LAB_HOME to keep builds and runs somewhere other than the temporary directory, and
 # SCROLL_LAB_CONFIGURATION=debug for a quicker build that measures nothing about smoothness.
@@ -47,6 +53,8 @@ max_lanes=8
 lane=""
 # A cap on a run that never ends, not a measurement: the longest plan takes a few minutes.
 run_ceiling_seconds=1800
+# Written into every bundle and compared by the cache, so a change to `inject` builds again.
+inject_version=2
 
 say() { print -ru2 -- "scroll lab: $*" }
 
@@ -99,6 +107,7 @@ PY
 inject() {
   local source="$1"
   cp "$repo/Sources/Bloom/Design/ScrollLab.swift" "$source/Sources/Bloom/Design/ScrollLab.swift"
+  inject_follow "$source"
   local launcher="$source/Sources/Bloom/BloomLauncher.swift"
   if [[ -f "$launcher" ]]; then
     grep -q "ScrollLab.isRequested" "$launcher" && return
@@ -127,6 +136,23 @@ SWIFT
   fi
 }
 
+# Lets `--scroll-lab-follow` stand for an active window. Skipped, and said, for a revision without
+# the signal: its follow runs then show no travel, which the report counts.
+inject_follow() {
+  local signal="$1/Sources/Bloom/Views/Transcript/TranscriptWindowActivitySignal.swift"
+  [[ -f "$signal" ]] || { say "no window activity signal in ${1:t}, the follower stays off"; return; }
+  python3 -I - "$signal" <<'PY'
+import sys, pathlib
+path = pathlib.Path(sys.argv[1])
+text = path.read_text()
+flag = '|| CommandLine.arguments.contains("--scroll-lab-follow")'
+marker = "follower.isWindowActive = state != .inactive\n"
+if flag not in text:
+    assert marker in text, "TranscriptWindowActivitySignal: window activity line not found"
+    path.write_text(text.replace(marker, marker[:-1] + " " + flag + "\n", 1))
+PY
+}
+
 build_one() {
   local commit app source log lock lock_fd
   commit="$(commit_of "$1")"
@@ -144,7 +170,8 @@ build_one() {
 
 build_unlocked() {
   local commit="$1" app="$2" source log
-  if [[ -x "$app/Contents/MacOS/Bloom" && "$app/Contents/MacOS/Bloom" -nt "$repo/Sources/Bloom/Design/ScrollLab.swift" ]]; then
+  if [[ -x "$app/Contents/MacOS/Bloom" && "$app/Contents/MacOS/Bloom" -nt "$repo/Sources/Bloom/Design/ScrollLab.swift" \
+        && "$(cat "$app/Contents/Resources/scroll-lab-inject" 2>/dev/null)" == "$inject_version" ]]; then
     say "build $commit is cached"
     return
   fi
@@ -174,6 +201,7 @@ bundle() {
   cp "$bin/Bloom" "$app/Contents/MacOS/Bloom"
   cp "$source/Resources/Info.plist" "$app/Contents/Info.plist"
   ditto "$source/Resources" "$app/Contents/Resources"
+  print -r -- "$inject_version" > "$app/Contents/Resources/scroll-lab-inject"
   [[ -n "$framework" ]] && ditto "$framework" "$app/Contents/Frameworks/Sparkle.framework"
   local plist="$app/Contents/Info.plist"
   /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $bundle_id" "$plist"
@@ -243,13 +271,15 @@ prepare() {
 }
 
 run() {
-  local builds="HEAD" repeat=3 sizes="1440x900,1100x800" scenarios="" out=""
+  local builds="HEAD" repeat=3 sizes="1440x900,1100x800" scenarios="" out="" follow=false
+  local -a follow_args
   while (( $# )); do
     case "$1" in
       --builds) builds="$2"; shift 2 ;;
       --repeat) repeat="$2"; shift 2 ;;
       --sizes) sizes="$2"; shift 2 ;;
       --scenarios) scenarios="$2"; shift 2 ;;
+      --follow) follow=true; follow_args=(--scroll-lab-follow); shift ;;
       --out) out="$2"; shift 2 ;;
       *) say "unknown option $1"; return 2 ;;
     esac
@@ -279,9 +309,10 @@ run() {
         load="$(LC_ALL=C sysctl -n vm.loadavg | awk '{print $2}' | tr , .)"
         launch_status=0
         seconds="$(launch "$(lane_app_path "$commit")" "$directory" \
-          --scroll-lab "$directory/trace.ndjson" --scroll-lab-plan "$out/plan-$size.json")" || launch_status=$?
+          --scroll-lab "$directory/trace.ndjson" --scroll-lab-plan "$out/plan-$size.json" \
+          "${follow_args[@]}")" || launch_status=$?
         mv "$directory/trace.ndjson" "$directory/run.ndjson" 2>/dev/null || say "no trace in $directory"
-        print -r -- "{\"build\": \"$label\", \"commit\": \"$commit\", \"size\": \"$size\", \"pass\": $pass, \"seconds\": $seconds, \"loadBefore\": $load, \"exitStatus\": $launch_status}" \
+        print -r -- "{\"build\": \"$label\", \"commit\": \"$commit\", \"size\": \"$size\", \"pass\": $pass, \"follow\": $follow, \"seconds\": $seconds, \"loadBefore\": $load, \"exitStatus\": $launch_status}" \
           > "$directory/run.meta.json"
         rm -f "$directory/bloom.sqlite"*
       done
