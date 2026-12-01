@@ -196,4 +196,78 @@ struct TranscriptScrollStateTests {
         #expect(end.isWritable(underHand: false, followerHoldsEnd: false))
         #expect(State(place: .row(.row(4), delta: 0)).isWritable(underHand: false, followerHoldsEnd: true))
     }
+
+    // MARK: The trail, which is the follower's gap held as state
+
+    private static let frame: Double = 1.0 / 120
+
+    @Test("content landing under a reader at the end is drawn short of it by what arrived")
+    func growthOpensATrail() {
+        let geometry = Self.stacked(rows: 20)
+        var state = State()
+        state.apply(.grew(by: 28))
+        #expect(state.trail == 28)
+        #expect(state.origin(in: geometry) == Self.end(of: geometry) - 28)
+    }
+
+    @Test("the trail closes frame by frame and lands exactly on the end")
+    func trailCloses() {
+        let geometry = Self.stacked(rows: 20)
+        var state = State()
+        state.apply(.grew(by: 60))
+        var trails: [Double] = []
+        for _ in 0..<120 where state.isTravelling {
+            state.apply(.frame(elapsed: Self.frame))
+            trails.append(state.trail)
+        }
+        #expect(zip(trails, trails.dropFirst()).allSatisfy { $1 < $0 })
+        #expect(!state.isTravelling)
+        #expect(state.origin(in: geometry) == Self.end(of: geometry))
+    }
+
+    @Test("a tall arrival is capped at the take-back rather than travelled in full")
+    func tallArrivalIsCapped() {
+        var state = State()
+        state.apply(.grew(by: 30))
+        state.apply(.grew(by: 400))
+        #expect(state.trail == TranscriptFollow.takeBack)
+    }
+
+    @Test("a reader who scrolls away mid travel ends it, and nothing else does")
+    func readerEndsTheTravel() {
+        var state = State()
+        state.apply(.grew(by: 50))
+        for writers: TranscriptClipMove.Writers in [.table, .documentResize, .viewportResize, .follower] {
+            state.apply(.clipMoved(to: .row(.row(3), delta: 0), by: writers))
+        }
+        #expect(state.place == .end)
+        #expect(state.trail == 50)
+        state.apply(.clipMoved(to: .row(.row(3), delta: 0), by: .reader))
+        #expect(state.place == .row(.row(3), delta: 0))
+        #expect(!state.isTravelling)
+    }
+
+    @Test("rows landing below a reader who is up the page open no trail")
+    func noTrailAwayFromTheEnd() {
+        var state = State(place: .row(.row(2), delta: 10))
+        state.apply(.grew(by: 120))
+        #expect(state.trail == 0)
+    }
+
+    @Test("a navigation ends a travel, the jump to the end included")
+    func navigationEndsTheTravel() {
+        var state = State()
+        state.apply(.grew(by: 40))
+        state.apply(.navigated(.end))
+        #expect(state.place == .end)
+        #expect(state.trail == 0)
+    }
+
+    @Test("a frame with no time in it leaves the trail where it was")
+    func emptyFrame() {
+        var state = State()
+        state.apply(.grew(by: 40))
+        state.apply(.frame(elapsed: 0))
+        #expect(state.trail == 40)
+    }
 }

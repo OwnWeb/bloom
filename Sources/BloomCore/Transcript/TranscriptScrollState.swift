@@ -17,6 +17,10 @@ public struct TranscriptScrollState: Equatable, Sendable {
         case navigated(Place)
         /// Any move of the clip view, with the place read from it and whoever was writing.
         case clipMoved(to: Place, by: TranscriptClipMove.Writers)
+        /// Content arrived under a reader at the end, and the travel to it is to be watched.
+        case grew(by: Double)
+        /// Time passed on the display clock, in seconds, while a travel was under way.
+        case frame(elapsed: Double)
     }
 
     public struct RowFrame: Equatable, Sendable {
@@ -47,6 +51,17 @@ public struct TranscriptScrollState: Equatable, Sendable {
 
     public private(set) var place: Place
 
+    /// How far short of the end the view is drawn while it travels there, in points: what arrived
+    /// under a reader at the end, closing frame by frame. Nought whenever the place is not the end.
+    ///
+    /// **This is the follower's gap, held here rather than guessed.** It used to decide whose gap
+    /// it was by reading the clip view back against a mark, and a fold, a rounding or a clamp read
+    /// as a reader leaving. A reader leaving is now an attributed move, which clears it.
+    public private(set) var trail: Double = 0
+
+    /// Whether a travel is under way, which is what the display clock has to keep running for.
+    public var isTravelling: Bool { trail > 0 }
+
     public init(place: Place = .end) {
         self.place = place
     }
@@ -55,9 +70,16 @@ public struct TranscriptScrollState: Equatable, Sendable {
         switch event {
         case .navigated(let place):
             self.place = place
+            trail = 0
         case .clipMoved(let place, let writers):
             guard Self.isReaderMove(writers) else { return }
             self.place = place
+            trail = 0
+        case .grew(let points):
+            guard place == .end else { return }
+            trail = TranscriptFollow.trail(gap: trail, grew: points)
+        case .frame(let elapsed):
+            trail = TranscriptFollow.closing(gap: trail, frame: elapsed)
         }
     }
 
@@ -103,9 +125,10 @@ public struct TranscriptScrollState: Equatable, Sendable {
     private func target(in geometry: Geometry) -> Double? {
         switch place {
         case .end:
-            return TranscriptAnchor.end(
+            let end = TranscriptAnchor.end(
                 contentHeight: geometry.contentHeight, viewportHeight: geometry.viewportHeight
             )
+            return end - trail
         case .row(let id, let delta):
             guard let frame = geometry.frame(id) else { return nil }
             return TranscriptAnchor.offset(rowTop: frame.top, delta: delta)
