@@ -70,6 +70,14 @@ use `--no-install` for verification or install from an external terminal. Run on
 at a time because both modes share the destination. Fast mode also locks its cache per checkout;
 release mode shares `/tmp/bloom-dev-src` and `/tmp/bloom-dev-build` across checkouts.
 
+Another workspace may be testing the build that is installed, and an idle agent does not mean its
+test is over: the owner may be the one testing. Before installing, ask that workspace with
+`workspace_say` and wait for its answer. The last fast install came from the checkout whose path
+hashes to the newest `/tmp/bloom-dev-fast-<hash>` (`printf '%s' "$PWD" | shasum | cut -c1-12`
+from that checkout), and `workspace_list` gives each workspace's path. Every fast build of the same base carries the same
+`BloomMasterCommit`, so tell two builds apart by the binary's hash
+(`shasum -a 256 "$HOME/Applications/Bloom Dev.app/Contents/MacOS/Bloom"`), not by that label.
+
 On failure, read the log path printed by the script. Fast mode uses
 `/tmp/bloom-dev-fast-<checkout-hash>/build.log`; release mode uses `/tmp/bloom-dev-build.log`.
 Compilation and signing finish before installation, so failure in either leaves the previous
