@@ -28,6 +28,15 @@ struct TranscriptFollowTests {
         #expect(TranscriptFollow.arrivedBelow(documentGrew: -40, lineMoved: 0) == 0)
     }
 
+    /// Measured in the lab: rows measured above the reader moved the top row by their height to
+    /// within a fraction of a point, and each remainder was a travel that stopped the measuring.
+    @Test("a remainder under half a point is rounding, not an arrival")
+    func roundingIsNotAnArrival() {
+        #expect(TranscriptFollow.arrivedBelow(documentGrew: 2_266.33, lineMoved: 2_266) == 0)
+        #expect(TranscriptFollow.arrivedBelow(documentGrew: 0.4, lineMoved: 0) == 0)
+        #expect(TranscriptFollow.arrivedBelow(documentGrew: 28, lineMoved: 0.25) == 27.75)
+    }
+
     @Test("a message and activity line travel their full height without an initial jump")
     func sendsDoNotSkipTheFirstPartOfTheirTravel() {
         #expect(TranscriptFollow.trail(gap: 0, grew: 84) == 84)

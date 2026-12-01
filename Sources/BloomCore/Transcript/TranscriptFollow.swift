@@ -125,10 +125,14 @@ public enum TranscriptFollow {
     /// the only part that is content arriving. Growth above that row moves it down by as much, and
     /// is history put back behind the tail or a row above remeasured: travelled, it slid the text
     /// down and back up again. Nought when that row has gone, a list rebuilt rather than content
-    /// arriving.
+    /// arriving, and nought under half a point: a row's top is laid out on whole points and its
+    /// height is not, and that remainder opened a travel of a fraction of a point after every
+    /// batch of rows measured above the reader. Each one moved the clip view, which stopped the
+    /// measuring for 150 ms, and a long conversation took a third longer to arrive.
     public static func arrivedBelow(documentGrew: Double, lineMoved: Double?) -> Double {
         guard let lineMoved, documentGrew > 0 else { return 0 }
-        return max(0, documentGrew - max(0, lineMoved))
+        let below = documentGrew - max(0, lineMoved)
+        return below > arrived ? below : 0
     }
 
     /// The gap once content has grown under a view travelling to the end: what arrived is added
