@@ -182,19 +182,10 @@ struct TranscriptScrollStateTests {
     /// reader remeasured mid gesture, with the text sliding by the correction.
     @Test("under the hand a row is still written and the end never is")
     func underTheHand() {
-        #expect(State(place: .row(.row(4), delta: 12)).isWritable(underHand: true, followerHoldsEnd: false))
-        #expect(State(place: .aimed(.setup, anchor: 1)).isWritable(underHand: true, followerHoldsEnd: false))
-        #expect(!State(place: .end).isWritable(underHand: true, followerHoldsEnd: false))
-    }
-
-    /// Two things pinning one clip view is the instant pin winning with the travel invisible
-    /// underneath it. A follower that has let the end go no longer holds it, so the table does.
-    @Test("the end is left to a follower travelling to it, and written once it is not")
-    func followerHoldingTheEnd() {
-        let end = State(place: .end)
-        #expect(!end.isWritable(underHand: false, followerHoldsEnd: true))
-        #expect(end.isWritable(underHand: false, followerHoldsEnd: false))
-        #expect(State(place: .row(.row(4), delta: 0)).isWritable(underHand: false, followerHoldsEnd: true))
+        #expect(State(place: .row(.row(4), delta: 12)).isWritable(underHand: true))
+        #expect(State(place: .aimed(.setup, anchor: 1)).isWritable(underHand: true))
+        #expect(!State(place: .end).isWritable(underHand: true))
+        #expect(State(place: .end).isWritable(underHand: false))
     }
 
     // MARK: The trail, which is the follower's gap held as state

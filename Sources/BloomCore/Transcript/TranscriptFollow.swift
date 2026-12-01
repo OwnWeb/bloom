@@ -189,6 +189,16 @@ public enum TranscriptFollow {
         return left <= arrived ? 0 : left
     }
 
+    /// Of what the document grew by, what landed below the line the reader was on, which is the
+    /// only part that is content arriving. Growth above that line moves it down by as much, and is
+    /// history put back behind the tail or a row above remeasured: travelled, it slid the text
+    /// down and back up again. Nought when that line's row has gone, a list rebuilt rather than
+    /// content arriving.
+    public static func arrivedBelow(documentGrew: Double, lineMoved: Double?) -> Double {
+        guard let lineMoved, documentGrew > 0 else { return 0 }
+        return max(0, documentGrew - max(0, lineMoved))
+    }
+
     /// The gap once content has grown under a view travelling to the end: what arrived is added
     /// to the travel, so the text the eye was on stays put, and capped at `takeBack` past the
     /// threshold, so a tall arrival is a settle rather than a tour. See `start`.
