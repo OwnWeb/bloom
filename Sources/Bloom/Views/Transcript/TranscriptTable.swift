@@ -298,9 +298,9 @@ struct TranscriptTable: NSViewRepresentable {
         scroll.automaticallyAdjustsContentInsets = false
         // **No content insets, and the lazy stack's `.padding(.vertical, TranscriptLayout.block)`
         // is therefore missing.** An inset moves the end of the scrollable range away from
-        // `document.height - clip.height`, which is the number this file, the glide and the
-        // follower all use for "the end", and three places disagreeing about where the end is is a
-        // worse bug than a transcript with no air above its first row. The padding is on the first
+        // `document.height - clip.height`, which is the number this file and the glide use for
+        // "the end", and two places disagreeing about where the end is is a worse bug than a
+        // transcript with no air above its first row. The padding is on the first
         // and last entries instead: see the setup and streaming entries in `TranscriptListView`.
         scroll.contentInsets = .init()
 
@@ -1720,8 +1720,8 @@ struct TranscriptTable: NSViewRepresentable {
             return chunks
         }
 
-        /// Somebody is taking the view somewhere that is not the end, so the follower's claim on it
-        /// comes down and the place is where the view stands until they name another.
+        /// Somebody is taking the view somewhere that is not the end, so the place is where the view
+        /// stands until they name another.
         private func aimingElsewhere() {
             releaseEnd()
         }
@@ -1935,8 +1935,7 @@ struct TranscriptTable: NSViewRepresentable {
         }
 
         /// At rest, whether the screen shows the place: the invariant `reconcile` keeps. A
-        /// disagreement is the hand, the follower or a writer nobody claims, and the last move says
-        /// which.
+        /// disagreement is the hand or a writer nobody claims, and the last move says which.
         private func comparePlace() {
             guard holdView?.isHolding != true, let gap = placeGap,
                   gap > TranscriptClipMove.slack else { return }
@@ -1988,8 +1987,7 @@ struct TranscriptTable: NSViewRepresentable {
             guard !isLiveScrolling else { return }
             isLiveScrolling = true
             setLiveScrollClipping(true)
-            // The reader outranks every standing claim on this view, including one made by a
-            // follower that is about to be paused for exactly this reason.
+            // The reader outranks every standing claim on this view, a travel to the end included.
             aimingElsewhere()
             onLiveScrollChange?(true)
         }
@@ -2006,8 +2004,8 @@ struct TranscriptTable: NSViewRepresentable {
         /// hold down on the frame it reaches here.
         ///
         /// **And a gesture that begins here can end without anything saying so, which used to
-        /// latch the hold on for good.** `isLiveScrolling` refuses `goToEnd` and pauses the
-        /// follower, so a step arriving after its own gesture's `didEndLiveScroll` turned both
+        /// latch the hold on for good.** `isLiveScrolling` refuses `goToEnd` and holds the
+        /// travel to the end, so a step arriving after its own gesture's `didEndLiveScroll` turned both
         /// mechanisms off and nothing turned them back on until the next cleanly completed
         /// gesture. That is the "sometimes it just stops following" shape, and it survives a whole
         /// session because nothing else clears the flag: the settle that would notice is itself

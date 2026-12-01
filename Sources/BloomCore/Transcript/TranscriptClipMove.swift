@@ -12,8 +12,6 @@ public enum TranscriptClipMove {
 
         /// The table's own placement.
         public static let table = Writers(rawValue: 1 << 0)
-        /// A frame of the live end follower.
-        public static let follower = Writers(rawValue: 1 << 1)
         /// The document changing size: AppKit keeping the origin inside it, or the table being told
         /// new row heights.
         public static let documentResize = Writers(rawValue: 1 << 2)
@@ -23,7 +21,7 @@ public enum TranscriptClipMove {
         public static let reader = Writers(rawValue: 1 << 4)
 
         private static let names: [(Writers, String)] = [
-            (.table, "table"), (.follower, "follower"), (.documentResize, "document"),
+            (.table, "table"), (.documentResize, "document"),
             (.viewportResize, "viewport"), (.reader, "reader")
         ]
 
