@@ -17,7 +17,8 @@
 #       --deltas <n>                           default 200
 #   ./Tools/scroll-lab.sh profile <ref> <scenario> <corpus> [WxH] [step]
 #                                              one scenario again, with `sample` from its step (default up)
-#                                              for SCROLL_LAB_SAMPLE_SECONDS (default 30)
+#                                              for SCROLL_LAB_SAMPLE_SECONDS (default 30), with the
+#                                              follower running when SCROLL_LAB_FOLLOW is set
 #
 # **Nothing here is seen and nothing takes focus.** Each run is `open -g -n -W` on a bundle with its
 # own identifier (`be.spatie.bloom.scroll-lab`), `LSUIElement` set, and a database of its own named
@@ -391,7 +392,8 @@ json.dump(plan, open(path, "w"))
 PY
   cp "$out/corpus/bloom.sqlite" "$out/run/bloom.sqlite"
   launch "$(lane_app_path "$commit")" "$out/run" \
-    --scroll-lab "$out/run/trace.ndjson" --scroll-lab-plan "$out/plan.json" >/dev/null &
+    --scroll-lab "$out/run/trace.ndjson" --scroll-lab-plan "$out/plan.json" \
+    ${SCROLL_LAB_FOLLOW:+--scroll-lab-follow} >/dev/null &
   local launched=$!
   for _ in {1..600}; do
     grep -q "$scenario/$corpus/$phase" "$out/run/stderr.log" 2>/dev/null && break
