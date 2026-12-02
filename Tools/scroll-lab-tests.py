@@ -136,6 +136,21 @@ class FollowJudgementTests(unittest.TestCase):
         entry = self.judge("suivi/texte/follow", [], from_end=72)
         self.assertEqual(entry["failures"], ["mesure invalide : aucune image, écran éteint ?"])
 
+    def test_a_live_chat_shown_while_it_travels_is_judged_on_its_frames(self):
+        travel = [[0, 1000, 2000, 600, 0], [1, 1010, 2020, 600, 0], [2, 1030, 2030, 600, 0]]
+        shrink = [[3, 869, 1869, 600, 0]]
+        record = {"step": {"kind": "select", "label": "vivant-onglet/neuve/back"}, "t0": 0, "t1": 1,
+                  "frames": travel + shrink, "place": {"fromEnd": 41},
+                  "result": {"stable": False, "shifts": [[0, 264, 0.0, 0.5]]}}
+        self.assertEqual(LAB.judge(record, {}, True)["failures"], [])
+        record["frames"].append([4, 669, 1869, 600, 0])
+        self.assertEqual(LAB.judge(record, {}, True)["failures"], ["saut vers le haut x1 (pire 200 pt)"])
+
+    def test_a_live_chat_reopened_a_travel_short_of_its_end_is_reopened_at_its_end(self):
+        self.assertEqual(LAB.reopening_failures({"fromEnd": 0}, {"fromEnd": 41}, LAB.FOLLOW_THRESHOLD), [])
+        self.assertEqual(LAB.reopening_failures({"fromEnd": 0}, {"fromEnd": 41}),
+                         ["rouverte ailleurs (41 pt du bas au lieu du bas)"])
+
     def test_the_following_ends_at_the_end_once_the_agent_stops(self):
         entry = self.judge("suivi/texte/after", [], from_end=30)
         self.assertEqual(entry["failures"], ["lâche la fin (30 pt du bas)"])

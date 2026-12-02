@@ -899,7 +899,9 @@ def analyse(path, follow=False):
             reopened = left.get(conversation)
         entry = judge(record, places, follow)
         if step["kind"] == "select" and reopened:
-            entry["failures"].extend(reopening_failures(reopened, entry["place"]))
+            travelling = follow and following_live_end(entry["scenario"], entry["phase"])
+            entry["failures"].extend(reopening_failures(
+                reopened, entry["place"], FOLLOW_THRESHOLD if travelling else END_SLACK))
         if step["kind"] == "resize":
             left.clear()
         places[entry["label"]] = entry["place"]
@@ -940,7 +942,14 @@ def judge(record, places, follow=False):
         # In `suivi` the agent goes on writing through the jump, so the end moves under it and the
         # rows it lands shift the text: what is judged there is reaching the following, not a rest.
         writing = scenario == "suivi"
-        if entry["arrival"]["slides"] and not writing:
+        # With the follower running, a chat whose agent writes moves as it is shown, and its rows
+        # all look alike: the capture comparison matched one row against the next and read a
+        # travel as a jump of a row's height, in every build. The frames say where the view went.
+        if follow and following_live_end(scenario, phase):
+            jumps = unexplained_rises(frames)
+            if jumps:
+                failures.append(f"saut vers le haut x{len(jumps)} (pire {max(jumps):.0f} pt)")
+        elif entry["arrival"]["slides"] and not writing:
             failures.append(f"recalage visible x{len(entry['arrival']['slides'])}")
         if kind == "jump" and not result.get("atEnd") and not writing:
             failures.append("saut : pas arrivé en bas")
@@ -949,7 +958,7 @@ def judge(record, places, follow=False):
     elif kind == "pane":
         judge_pane(entry, result, place)
     elif kind == "capture":
-        judge_capture(entry, scenario, phase, result, place, places)
+        judge_capture(entry, scenario, phase, result, place, places, follow)
     elif kind == "streamStop":
         entry["stream"] = result
         if result.get("tailCharacters", 0) <= 0:
@@ -1107,6 +1116,7 @@ def live_end_failures(place, limit=END_SLACK):
 
 # `TranscriptFollow`'s own figures. The follower trails the end by up to its take-back on purpose,
 # and a gap past `ScrollEnd.threshold` is a reader somewhere else, so a following view stays under it.
+FOLLOW_TAKE_BACK = 72
 FOLLOW_THRESHOLD = 96
 FOLLOW_ARRIVED = 0.5
 # A travel is this many frames closing a gap: one frame short of the end is a late frame, not an
@@ -1114,6 +1124,22 @@ FOLLOW_ARRIVED = 0.5
 TRAVEL_FRAMES = 3
 # Scenarios whose reader is at the end when the agent stops, so the following ends there.
 SETTLES_AT_END = ("flux", "direct-longue", "repli", "suivi")
+
+
+def unexplained_rises(frames):
+    """Frames where the view went up by more than a clip view's rounding without the document
+    having shrunk by as much: a row at the end replaced by a shorter one takes the view with it,
+    and that is the end being kept, not a jump."""
+    present = [frame for frame in frames if frame[2] > 0]
+    rises = []
+    for before, frame in zip(present, present[1:]):
+        if frame[4] != before[4]:
+            continue
+        rose = before[1] - frame[1]
+        shrank = max(0.0, before[2] - frame[2])
+        if rose - shrank > END_SLACK:
+            rises.append(rose - shrank)
+    return rises
 
 
 def follow_track(frames):
@@ -1169,7 +1195,7 @@ def same_place(left, right):
         (left.get("table") or {}).get(k) == (right.get("table") or {}).get(k) for k in table_keys)
 
 
-def judge_capture(entry, scenario, phase, result, place, places):
+def judge_capture(entry, scenario, phase, result, place, places, follow=False):
     entry["blank"] = result.get("blank")
     entry["ocr"] = result.get("ocr") or {}
     if phase in ("top", "end"):
@@ -1177,8 +1203,10 @@ def judge_capture(entry, scenario, phase, result, place, places):
             if not seen:
                 entry["failures"].append("première ligne invisible en haut" if token == FIRST_MARK
                                          else "dernière ligne invisible en bas")
+    # A chat whose agent is still writing may be a travel short of its end when it is captured.
+    reopened_limit = FOLLOW_THRESHOLD if follow and scenario.startswith("vivant-") else END_SLACK
     if scenario in ("neuve", "largeur-ouvert", "largeur-ferme", "vivant-onglet", "vivant-espace") \
-            and phase == "return" and place.get("fromEnd", 0) > 4:
+            and phase == "return" and place.get("fromEnd", 0) > reopened_limit:
         entry["failures"].append(f"rouverte ailleurs qu'en bas ({place['fromEnd']:.0f} pt du bas)")
     pixels = result.get("pixels")
     if pixels and phase == "return":
@@ -1195,12 +1223,12 @@ def judge_capture(entry, scenario, phase, result, place, places):
             entry["failures"].append(f"retour pas en bas ({place['fromEnd']:.0f} pt du bas)")
 
 
-def reopening_failures(before, after):
+def reopening_failures(before, after, limit=END_SLACK):
     """A conversation left at its end has to open at its end. Anywhere else, the distance from the
     end is no measure: a table reopened on a window of history holds the same row with fewer rows
     under it, measured, so the pixel comparison of the A to B to A return is what judges those."""
     was, now = before.get("fromEnd"), after.get("fromEnd")
-    if was is None or now is None or was > 4 or now <= 4:
+    if was is None or now is None or was > END_SLACK or now <= limit:
         return []
     return [f"rouverte ailleurs ({now:.0f} pt du bas au lieu du bas)"]
 
