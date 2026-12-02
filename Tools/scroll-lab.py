@@ -483,7 +483,10 @@ GESTURES = {
 CLIMBS = {"molette": ["texte", "sousagents"], "trackpad": LONG, "frenetique": ["markdown", "outils"]}
 ALL_SCENARIOS = ["arrivee", "bascule", "molette", "trackpad", "frenetique", "saut", "redimension", "direct", "fleuve",
                  "direct-longue", "retour", "derive", "onglet", "neuve", "largeur", "vivant", "repli", "flux",
-                 "flux-lecture", "clavier", "suivi"]
+                 "flux-lecture", "clavier", "suivi", "sans-hauteur"]
+# A window this short leaves the transcript no height once the composer and the tab strip are laid
+# out, which is what a pane picked before it has a height looks like.
+NO_TRANSCRIPT_HEIGHT = 180
 # Corpora whose workspace gets a second chat, so the pane can leave a conversation for another tab.
 TABBED = ["outils", "longue", "markdown", "neuve"]
 
@@ -721,6 +724,27 @@ def plan(manifest_path, output, size, scenarios):
             step("appendStop", f"{prefix}/stop")
             step("rest", f"{prefix}/after", ms=1000)
             visit(other, f"{prefix}/back")
+    if "sans-hauteur" in scenarios:
+        # A chat opened in a pane with no height, the condition of the jumps logged on 17 and 18
+        # November: the window is too short for the transcript while the chat is picked again,
+        # and given back its height once it is shown. It has to be where it was left.
+        for name, other, fraction in [("longue", "texte", None), ("markdown", "outils", 0.5),
+                                      ("geante", "texte", 0.5)]:
+            prefix = f"sans-hauteur-{'fin' if fraction is None else 'milieu'}/{name}"
+            visit(name, f"{prefix}/select")
+            if fraction is None:
+                step("jump", f"{prefix}/to-end")
+            else:
+                place(f"{prefix}/place", fraction)
+            step("rest", f"{prefix}/rest-before", ms=1200)
+            step("capture", f"{prefix}/leave")
+            visit(other, f"{prefix}/away")
+            step("resize", f"{prefix}/squash", width=width, height=NO_TRANSCRIPT_HEIGHT)
+            visit(name, f"{prefix}/back")
+            step("rest", f"{prefix}/rest-squashed", ms=800)
+            step("resize", f"{prefix}/unsquash", width=width, height=height)
+            step("rest", f"{prefix}/rest-back", ms=1500)
+            step("capture", f"{prefix}/return", compareTo=f"{prefix}/leave")
     if "suivi" in scenarios:
         # Rows landing faster than a travel settles, so the follower is always mid travel: a reader
         # who scrolls up then must keep their page, and the jump pill must start the following again.
@@ -937,7 +961,8 @@ def judge(record, places, follow=False):
             "longestMs": max(first, entry["frames"]["longest"]), "stable": result.get("stable", True)}
         if following_live_end(scenario, phase):
             failures.extend(live_end_failures(place, FOLLOW_THRESHOLD if follow else END_SLACK))
-        elif not result.get("stable", True):
+        elif not result.get("stable", True) and not scenario.startswith("sans-hauteur"):
+            # A chat picked in a pane with no height has nothing to come to rest in.
             failures.append("jamais au repos")
         # In `suivi` the agent goes on writing through the jump, so the end moves under it and the
         # rows it lands shift the text: what is judged there is reaching the following, not a rest.
