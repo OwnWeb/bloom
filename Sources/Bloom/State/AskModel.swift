@@ -23,6 +23,13 @@ final class AskModel {
     private var openingTask: Task<Void, Never>?
     private var loading: Set<SessionID> = []
     private var sessionsWithHistory: Set<SessionID> = []
+    /// Where each conversation was left, which is also what keys its measured row heights.
+    ///
+    /// **An Ask conversation had no memory at all**, so every return to one was a cold arrival:
+    /// no place to put back, and no heights, so a 330 row conversation was estimated at 54,000
+    /// points, measured down to 12,700 in four collapses, and took a second to show. Not observed:
+    /// it is written whenever a scroll settles and only read when a conversation arrives.
+    @ObservationIgnored private var panePositions: [SessionID: TranscriptPaneState] = [:]
 
     var transcript: TranscriptModel? { selectedID.flatMap { transcripts[$0] } }
     func transcript(for id: SessionID) -> TranscriptModel? { transcripts[id] }
@@ -30,6 +37,15 @@ final class AskModel {
     var session: Session? { transcript?.session ?? sessions.first { $0.id == selectedID } }
 
     init(app: AppModel) { self.app = app }
+
+    /// The memory an Ask conversation's transcript writes its place to. See `panePositions`.
+    func transcriptMemory() -> TranscriptPaneMemory {
+        TranscriptPaneMemory(
+            pane: "ask",
+            read: { [weak self] session in self?.panePositions[session] },
+            write: { [weak self] state, session in self?.panePositions[session] = state }
+        )
+    }
 
     func open() async {
         if let openingTask {
@@ -247,6 +263,7 @@ final class AskModel {
             )
             preparedDirectory = nil
             transcripts.removeValue(forKey: current.id)?.teardown()
+            panePositions[current.id] = nil
             paneStates.removeValue(forKey: current.id)?.discard()
             app.bridge?.retire(sessionID: current.id)
             unreadConversations.remove(current.id)
@@ -282,6 +299,7 @@ final class AskModel {
         do {
             let next = try await store.closeAskConversation(id: id, selected: selectedID)
             transcripts.removeValue(forKey: id)?.teardown()
+            panePositions[id] = nil
             paneStates.removeValue(forKey: id)?.suspend()
             app.bridge?.retire(sessionID: id)
             sessions.removeAll { $0.id == id }
