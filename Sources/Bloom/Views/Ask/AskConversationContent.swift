@@ -71,12 +71,13 @@ struct AskConversationContent: View {
 }
 
 private struct AskConversationView: View {
+    @Environment(AppModel.self) private var app
     let transcript: TranscriptModel
     @State private var isTranscriptScrolledUp = false
     @State private var room = ComposerRoom()
 
     var body: some View {
-        TranscriptView(transcript: transcript, emptyState: Self.opening) {
+        TranscriptView(transcript: transcript, emptyState: Self.opening, memory: app.ask.transcriptMemory()) {
             isTranscriptScrolledUp = $0
         }
         .environment(\.composerRoom, room)
