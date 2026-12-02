@@ -382,7 +382,9 @@ profile() {
   out="$lab_home/profiles/$commit-$scenario-$corpus-$phase-$(date +%H%M%S)-lane$lane"
   mkdir -p "$out/run"
   python3 -I "$repo/Tools/scroll-lab.py" seed "$out/corpus" >/dev/null
-  python3 -I "$repo/Tools/scroll-lab.py" plan "$out/corpus/corpus.json" "$out/plan.json" "$size" "$scenario" >/dev/null
+  # A label's scenario can carry a variant the plan does not: `bascule-milieu` is planned by `bascule`.
+  python3 -I "$repo/Tools/scroll-lab.py" plan "$out/corpus/corpus.json" "$out/plan.json" "$size" \
+    "${SCROLL_LAB_PLAN_SCENARIO:-$scenario}" >/dev/null
   python3 -I - "$out/plan.json" "$scenario/$corpus/" <<'PY'
 import json, sys
 path, prefix = sys.argv[1], sys.argv[2]
