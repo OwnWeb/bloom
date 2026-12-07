@@ -22,12 +22,7 @@ enum ExceptionLog {
         }
     }
 
-    /// `~/Library/Logs/Bloom/exceptions.log`, or the dev copy's own directory beside it.
-    private static var fileURL: URL {
-        let directory = Store.databaseDirectoryName(forBundleIdentifier: Bundle.main.bundleIdentifier)
-        return FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
-            .appending(path: "Logs/\(directory)/exceptions.log")
-    }
+    private static var fileURL: URL { LogsDirectory.url.appending(path: "exceptions.log") }
 
     private static func record(_ exception: NSException) {
         let threadState = Thread.current.threadDictionary

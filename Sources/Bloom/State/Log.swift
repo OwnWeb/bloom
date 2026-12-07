@@ -35,6 +35,9 @@ enum Log {
 
     static let crashes = Logger(subsystem: subsystem, category: "crashes")
 
+    /// A main thread that stopped answering, and which panes were laying out. See `StallWitness`.
+    static let stalls = Logger(subsystem: subsystem, category: "stalls")
+
     /// The launch sweep for project artwork, which is the only work the app does that nobody
     /// asked for and that changes something on screen. When a badge is suddenly a picture, this
     /// is where it says which projects it looked at and how long it spent.

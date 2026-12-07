@@ -65,6 +65,8 @@ private final class MeasuredHostingView: NSHostingView<AnyView> {
     var paneName = ""
 
     override func layout() {
+        StallWitness.enterLayout(paneName)
+        defer { StallWitness.leaveLayout(paneName) }
         guard PaneLayoutTiming.isEnabled else { return super.layout() }
         let started = CACurrentMediaTime()
         super.layout()
