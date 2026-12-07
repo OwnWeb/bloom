@@ -17,6 +17,7 @@ enum BloomLauncher {
         if WelcomeLayoutProbe.isRequested { WelcomeLayoutProbe.runAndExit() }
         if ReviewRunProbe.isRequested { ReviewRunProbe.runAndExit() }
         #endif
+        StallWitness.start()
         BloomApp.main()
     }
 }
