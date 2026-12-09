@@ -1648,6 +1648,8 @@ final class TranscriptModel {
     /// The session itself is going away, so the pump goes with it. The event stream never ends on
     /// its own, and a pump left iterating one holds its runner alive for the rest of the launch.
     func teardown() {
+        // Cleared, closed or replaced before its turn ended: a reopened chat must not close itself.
+        _ = app.takeChatCloseBooking(session.id)
         limitResumeWatch.cancel()
         app.saveLimitResume(nil, for: session.id)
         idleEvictionTask?.cancel()
@@ -1996,6 +1998,7 @@ final class TranscriptModel {
                 WorkspaceTurnEnding.ofResult(result, stoppedByOwner: wasStoppedByHand), in: session
             )
         }
+        app.closeChatIfRequested(session, wasStopped: wasStoppedByHand)
     }
 
     private func reportPendingPermissionAsk() async {
@@ -2168,6 +2171,7 @@ final class TranscriptModel {
                 )
                 await app.holdIfRequested(workspaceNow, endedIn: session.id, wasStopped: wasStoppedByHand)
             }
+            app.closeChatIfRequested(session, wasStopped: wasStoppedByHand, failed: true)
 
             history.isFinalisingTurn = false
 
@@ -2228,6 +2232,9 @@ final class TranscriptModel {
                 await app.noteWorkspaceTurnEnded(
                     WorkspaceTurnEnding.ofResult(result, stoppedByOwner: wasStoppedByHand), in: session
                 )
+            }
+            if !isReconcilingPresentation {
+                app.closeChatIfRequested(session, wasStopped: wasStoppedByHand)
             }
 
         case .permissionAsk:
