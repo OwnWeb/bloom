@@ -40,8 +40,11 @@ public enum ClaudeThreadCopy {
     ) throws -> Outcome {
         let sourceHome = URL(fileURLWithPath: source)
         let targetHome = URL(fileURLWithPath: target)
-        // A profile's home is often a link to a directory another login also uses.
-        guard sourceHome.resolvingSymlinksInPath() != targetHome.resolvingSymlinksInPath() else { return .sameHome }
+        // A profile's home is often a link to a directory another login also uses. Paths, not URLs:
+        // a URL to a real directory ends in a slash and one to a link does not, so they never match.
+        guard sourceHome.resolvingSymlinksInPath().path != targetHome.resolvingSymlinksInPath().path else {
+            return .sameHome
+        }
         guard let transcript = try transcript(sessionID: sessionID, in: sourceHome) else {
             throw Failure.noTranscript(sessionID: sessionID, home: source)
         }
