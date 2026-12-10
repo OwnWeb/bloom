@@ -53,7 +53,9 @@ struct AccountSwitchTests {
         let fromDefault = AccountSwitch.candidates(leaving: .system, kind: .claudeCode, readings: readings, at: now)
 
         #expect(fromProfile.map(\.profile) == [nil])
-        #expect(fromDefault.isEmpty)
+        // Listed so the menu is not empty, but spent, so not offered.
+        #expect(fromDefault.map(\.profile?.name) == ["azur"])
+        #expect(fromDefault.map(\.isSpent) == [true])
     }
 
     @Test func aSpentModelWeekOnlyCountsWhenItIsTheOneHit() {
