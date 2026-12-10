@@ -719,6 +719,8 @@ struct TranscriptListView: View {
             // settle it is meant to be showing. See `TranscriptArrivals`.
             let routeChoices = routePlacement.offer?.sessionStartSeq == row.seq ? offeredChoices : nil
             let limitHit = row.kind == .result ? limitHit(closing: index, in: rows) : nil
+            // Read only where the menu can appear, so the list does not follow every usage poll.
+            let offersAccounts = closesTranscript && row.isError && transcript.hasAccountsToOffer
             let key = TranscriptContentKey {
                 $0.combine(revealStage)
                 $0.combine(routeNote)
@@ -744,6 +746,7 @@ struct TranscriptListView: View {
                 $0.combine(closingTurn?.durationMS)
                 $0.combine(showsTurnDuration)
                 $0.combine(limitHit)
+                $0.combine(offersAccounts)
             }
             // Free, and no for the two kinds that make up most of a long session, so it is asked
             // here rather than inside the closure that runs per cell.

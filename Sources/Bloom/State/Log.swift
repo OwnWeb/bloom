@@ -66,6 +66,10 @@ enum Log {
     /// Run scripts: an autostart approval that could not be written, which is why nothing started.
     static let runScripts = Logger(subsystem: subsystem, category: "runScripts")
 
+    /// The login a chat runs under: a binding that could not be read, so its allowance reports
+    /// were dropped, and a thread copy that kept an account's own diverged version aside.
+    static let accounts = Logger(subsystem: subsystem, category: "accounts")
+
     /// Where a conversation opened and why, and the row heights the table refused. Both put a
     /// reader at the top or under a gap with nothing else to say so:
     /// `log show --last 1h --predicate 'category == "transcript"'`.
