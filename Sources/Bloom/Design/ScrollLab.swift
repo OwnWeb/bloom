@@ -250,6 +250,7 @@ private final class ScrollLabRun: NSObject {
         let firstFrame = frames.count
         let firstRootRelayout = ScrollLabRootRelayouts.count
         let began = now()
+        let cpuBefore = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
         PaneLayoutTiming.reset()
         var result: [String: Any] = [:]
         FileHandle.standardError.write(Data("scroll lab: step \(index) \(kind) \(step["label"] ?? "")\n".utf8))
@@ -279,6 +280,7 @@ private final class ScrollLabRun: NSObject {
             "frames": Array(frames[firstFrame...]), "result": result,
             "rootRelayouts": ScrollLabRootRelayouts.count - firstRootRelayout,
             "calls": PaneLayoutTiming.summary(),
+            "mainThreadCpuMs": Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - cpuBefore) / 1_000_000,
         ]
         // Which placement ran when, so a slow arrival can be read call by call.
         if kind == "select" { record["timeline"] = PaneLayoutTiming.timeline() }

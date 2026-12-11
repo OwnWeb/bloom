@@ -43,6 +43,7 @@
 # SCROLL_LAB_HOME to keep builds and runs somewhere other than the temporary directory, and
 # SCROLL_LAB_CONFIGURATION=debug for a quicker build that measures nothing about smoothness.
 # SCROLL_LAB_CORPORA=collee,texte runs only those corpora's steps of the chosen scenarios.
+# SCROLL_LAB_APP_ARGS="-workspace.columnCache 1" hands `run` launches extra arguments.
 set -euo pipefail
 zmodload zsh/system
 cd "$(dirname "$0")/.."
@@ -311,7 +312,7 @@ run() {
         launch_status=0
         seconds="$(launch "$(lane_app_path "$commit")" "$directory" \
           --scroll-lab "$directory/trace.ndjson" --scroll-lab-plan "$out/plan-$size.json" \
-          "${follow_args[@]}")" || launch_status=$?
+          "${follow_args[@]}" ${(z)SCROLL_LAB_APP_ARGS:-})" || launch_status=$?
         mv "$directory/trace.ndjson" "$directory/run.ndjson" 2>/dev/null || say "no trace in $directory"
         print -r -- "{\"build\": \"$label\", \"commit\": \"$commit\", \"size\": \"$size\", \"pass\": $pass, \"follow\": $follow, \"seconds\": $seconds, \"loadBefore\": $load, \"exitStatus\": $launch_status}" \
           > "$directory/run.meta.json"

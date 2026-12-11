@@ -790,6 +790,48 @@ def plan(manifest_path, output, size, scenarios):
             step("rest", f"{prefix}/reading", ms=6000)
             step("streamStop", f"{prefix}/stop")
             step("rest", f"{prefix}/after", ms=1000)
+    if "colonnes" in scenarios:
+        # What a cached workspace column costs while an agent streams, in front and behind.
+        # Compared across SCROLL_LAB_APP_ARGS="-workspace.columnCache 1" and the default.
+        streamed = corpora["texte"]
+        def stream(label, offset):
+            step("stream", label, session=streamed["session"], startSeq=streamed["rows"] + offset,
+                 intervalMs=40, chunk=14)
+        visit("texte", "colonnes/texte/select")
+        step("jump", "colonnes/texte/to-end")
+        step("rest", "colonnes/texte/settle", ms=2000)
+        stream("colonnes/texte/start-front", 400000)
+        step("rest", "colonnes/texte/front-alone", ms=6000)
+        visit("court", "colonnes/court/select")
+        step("rest", "colonnes/court/settle-streaming", ms=2000)
+        # Stored rows as well as deltas, as a real agent writes both.
+        step("append", "colonnes/texte/rows-behind", session=streamed["session"],
+             startSeq=streamed["rows"] + 600000, intervalMs=350)
+        step("rest", "colonnes/court/behind", ms=6000)
+        visit("texte", "colonnes/texte/return-streaming")
+        step("rest", "colonnes/texte/front-after-return", ms=3000)
+        step("appendStop", "colonnes/texte/rows-stop")
+        step("streamStop", "colonnes/texte/stop-behind")
+        visit("court", "colonnes/court/reselect")
+        step("rest", "colonnes/court/idle", ms=6000)
+        for name in ["markdown", "outils", "geante", "fleuve"]:
+            visit(name, f"colonnes/{name}/select")
+            step("rest", f"colonnes/{name}/settle", ms=2000)
+        visit("texte", "colonnes/texte/return")
+        step("jump", "colonnes/texte/to-end-again")
+        step("rest", "colonnes/texte/settle-again", ms=2000)
+        stream("colonnes/texte/start-many", 500000)
+        step("rest", "colonnes/texte/front-many", ms=6000)
+        step("streamStop", "colonnes/texte/stop-many")
+        # A reader who went up to read leaves mid-stream and comes back: the page must not move.
+        place("colonnes/texte/read-above", 0.8)
+        step("rest", "colonnes/texte/reading", ms=1500)
+        stream("colonnes/texte/start-reading", 700000)
+        visit("court", "colonnes/court/leave-reading")
+        step("rest", "colonnes/court/behind-reading", ms=5000)
+        visit("texte", "colonnes/texte/return-reading")
+        step("rest", "colonnes/texte/after-return-reading", ms=1500)
+        step("streamStop", "colonnes/texte/stop-reading")
     # SCROLL_LAB_CORPORA=collee,texte keeps those corpora's steps only, for a question about one of them.
     wanted = [name for name in os.environ.get("SCROLL_LAB_CORPORA", "").split(",") if name]
     if wanted:
