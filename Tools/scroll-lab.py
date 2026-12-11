@@ -793,10 +793,13 @@ def plan(manifest_path, output, size, scenarios):
     if "colonnes" in scenarios:
         # What a cached workspace column costs while an agent streams, in front and behind.
         # Compared across SCROLL_LAB_APP_ARGS="-workspace.columnCache 1" and the default.
+        # SCROLL_LAB_PARAGRAPH_EVERY=25 ends a paragraph every 25 deltas (about 375 characters), as
+        # real answers do; the default streams one open line.
         streamed = corpora["texte"]
+        paragraph_every = int(os.environ.get("SCROLL_LAB_PARAGRAPH_EVERY", "0"))
         def stream(label, offset):
             step("stream", label, session=streamed["session"], startSeq=streamed["rows"] + offset,
-                 intervalMs=40, chunk=14)
+                 intervalMs=40, chunk=14, paragraphEvery=paragraph_every)
         visit("texte", "colonnes/texte/select")
         step("jump", "colonnes/texte/to-end")
         step("rest", "colonnes/texte/settle", ms=2000)
