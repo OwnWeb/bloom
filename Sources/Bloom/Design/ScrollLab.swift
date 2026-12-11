@@ -774,18 +774,22 @@ private final class ScrollLabRun: NSObject {
             ))
         }
         let interval = milliseconds(step["intervalMs"], or: 40)
-        let chunk = String(repeating: "x", count: milliseconds(step["chunk"], or: 14)) + " "
+        let word = String(repeating: "x", count: milliseconds(step["chunk"], or: 14))
+        // Without it the whole answer is one open line, which defeats the per-line inline cache a
+        // real answer's finished paragraphs are served from.
+        let paragraphEvery = milliseconds(step["paragraphEvery"], or: 0)
         streaming?.cancel()
         streaming = Task { @MainActor in
             var sent = 0
             while !Task.isCancelled {
-                await transcript.acceptForProbe(.streamDelta(.text(chunk)))
+                let endsParagraph = paragraphEvery > 0 && (sent + 1) % paragraphEvery == 0
+                await transcript.acceptForProbe(.streamDelta(.text(word + (endsParagraph ? "\n\n" : " "))))
                 sent += 1
                 try? await Task.sleep(for: .milliseconds(interval))
             }
             return sent
         }
-        return ["intervalMs": interval, "chunk": chunk.count]
+        return ["intervalMs": interval, "chunk": word.count + 1, "paragraphEvery": paragraphEvery]
     }
 
     /// Waited for, like `appendStop`. The text stays in the tail, as no turn ends it.
