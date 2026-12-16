@@ -396,7 +396,7 @@ enum Snapshot {
         isRequested || isWindowCaptureRequested || isGalleryCaptureRequested
             || FrameProbe.isRequested || SwitchProbe.isRequested || ScrollProbe.isRequested
             || ResizeProbe.isRequested || TabProbe.isRequested || ComposerProbe.isRequested
-            || TranscriptLayoutProbe.isRequested
+            || TranscriptLayoutProbe.isRequested || StreamProbe.isRequested || JumpProbe.isRequested
             || WelcomeRestartProbe.isRequested
             || CommandLine.arguments.contains("--menu-probe")
     }
@@ -804,7 +804,8 @@ enum Snapshot {
                 try? await Task.sleep(for: .seconds(2))
 
                 let path = "\(output)/\(choice.name)-\(name).png"
-                if captureWindowServerImage(windowNumber: window.windowNumber, to: path) {
+                if await captureOwnWindow(window, to: path)
+                    || captureWindowServerImage(windowNumber: window.windowNumber, to: path) {
                     print(path)
                 } else {
                     FileHandle.standardError.write(Data(
@@ -909,6 +910,16 @@ enum Snapshot {
     private static func render() async {
         let output = directory
         try? FileManager.default.createDirectory(atPath: output, withIntermediateDirectories: true)
+
+        if CommandLine.arguments.contains("--usage-accounts-only") {
+            ProfileUsageGallery.render(to: output)
+            return
+        }
+
+        if CommandLine.arguments.contains("--chat-width") {
+            await ChatWidthSnapshots.render(to: output)
+            return
+        }
 
         let model = await seededModel()
 
@@ -1314,7 +1325,7 @@ private struct LimitsStateGallery: View {
             ),
             AgentQuota(
                 provider: .claudeCode,
-                window: QuotaWindow(key: "extra_usage", label: "Extra usage"),
+                window: .extraUsage,
                 measure: .counted(used: 17.2, limit: 50, unit: "USD"),
                 resetsAt: nil,
                 observedAt: now

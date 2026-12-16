@@ -17,6 +17,10 @@ struct MenuBarCatalogueTests {
         }
     }
 
+    @Test func onHoldShortcut() {
+        #expect(MenuBarCatalogue[.onHold].key == MenuShortcut("o", .command, .shift))
+    }
+
     @Test func fileHistoryShortcuts() {
         #expect(MenuBarCatalogue[.fileBack].key == MenuShortcut("[", .command))
         #expect(MenuBarCatalogue[.fileForward].key == MenuShortcut("]", .command))
@@ -93,6 +97,14 @@ struct MenuBarCatalogueTests {
         #expect(!MenuBarCatalogue.commands.contains(where: { $0.title.contains("Add Project") }))
     }
 
+    @Test("opening the browser client is a direct File command")
+    func browserClientCommand() {
+        let item = MenuBarCatalogue[.openWebClient]
+        #expect(item.menu == .file)
+        #expect(item.title == "Open Bloom in Browser")
+        #expect(item.key == nil)
+    }
+
     /// The two splits are the only items whose key lives on a submenu row, because they are the
     /// only submenus with a "same again" row for it to sit on. Anything else marked this way would
     /// be a key drawn beside an item AppKit never fires.
@@ -110,7 +122,7 @@ struct MenuBarCatalogueTests {
     @Test("a two-state item carries both of its titles")
     func twoStateItems() {
         let twoState = MenuBarCatalogue.commands.filter { $0.alternateTitle != nil }
-        #expect(Set(twoState.map(\.action)) == [.pin, .unreadMark])
+        #expect(Set(twoState.map(\.action)) == [.pin, .onHold, .unreadMark])
         for item in twoState {
             #expect(item.title(alternate: false) == item.title, "\(item.action)")
             #expect(item.title(alternate: true) == item.alternateTitle, "\(item.action)")

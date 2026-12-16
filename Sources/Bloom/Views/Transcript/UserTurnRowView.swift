@@ -30,6 +30,7 @@ import BloomCore
 /// the two answered the pointer. See `SentTurn` for the cut and `InlineChip` for the chip that
 /// takes either a file or a body.
 struct UserTurnRowView: View {
+    @AppStorage(TranscriptLinkPreferences.key) private var allowedLinkSchemes = ""
     var text: String
     /// The files this turn carried, worktree relative, in the order they were attached.
     var attachments: [String] = []
@@ -39,6 +40,11 @@ struct UserTurnRowView: View {
     var reviewChips: [ReviewTurnRecord.Chip] = []
     /// Which worktree those paths are relative to, and which review the chips open into.
     var home: TranscriptHome
+    /// When the turn was stored, shown beside the bubble on hover. Nil where there is no stored
+    /// turn to date, such as a subagent's prompt.
+    var sentAt: Date?
+    /// This message's place in the chat, for the Rewind menu. Nil draws no menu.
+    var rewindSeq: Int?
     private var background: Color { Palette.accentFill }
 
     @Environment(AppModel.self) private var app
@@ -74,6 +80,10 @@ struct UserTurnRowView: View {
     /// moment it arrives. Nil for every bubble nobody is pointing at, which is what keeps the
     /// probe below and the timer beside it off every other row in the transcript.
     @State private var hovered: FileChipHover?
+    @State private var isBubbleHovered = false
+    /// The time label's measured width, kept after the first hover so the next one places at once.
+    @State private var timeWidth: CGFloat = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// Where the sentence is in the window, read only while a pill in it is under the pointer. See
     /// `chipProbe`.
     @State private var textFrame: CGRect = .zero
@@ -83,6 +93,19 @@ struct UserTurnRowView: View {
     /// pointer crossing from one chip to the next raises the second before the first is told it
     /// was left.
     @State private var published: TranscriptHoverCard?
+    /// False where the caller folds the text itself, as the subagent pane does with its brief.
+    var foldsLongText = true
+    /// The `SentTurnPreview` stage drawn, past the last one for the whole message. Kept by the
+    /// caller, which outlives this view. Without `onReveal`, as for a message still being sent, the
+    /// head shows with no controls until the stored row takes over.
+    var stage = 0
+    var onReveal: ((Int) -> Void)?
+    @State private var copyFlash = CopyFlash()
+
+    /// The head drawn in place of a pasted page, or nil when the whole message is drawn. Read once
+    /// per pass and handed down, since each cut looks for Bloom's blocks across the whole paste;
+    /// only the fold controls cut once more, to name their button.
+    private var head: String? { foldsLongText ? SentTurnPreview.cut(text, stage: stage) : nil }
 
     /// How much of the pane a user turn always leaves empty on its left, so it reads as one side of
     /// a conversation even when it is short.
@@ -112,46 +135,88 @@ struct UserTurnRowView: View {
     private var side: HorizontalEdge { .trailing }
 
     var body: some View {
-        HStack(spacing: 0) {
+        HStack(alignment: .top, spacing: 0) {
             if side == .trailing { Spacer(minLength: Self.inset) }
 
-            VStack(alignment: side == .leading ? .leading : .trailing, spacing: TranscriptLayout.tight) {
-                CappedWidth(width: maxWidth) {
-                    bubble.padding(Self.padding)
+            HStack(alignment: .top, spacing: 0) {
+                if let rewindSeq, let rewind = linkActions.rewind {
+                    RewindMenu(seq: rewindSeq, rewind: rewind, isVisible: isBubbleHovered)
+                        .padding(.trailing, TranscriptLayout.tight)
+                        .padding(.top, Self.padding.top)
                 }
-                .padding(.bottom, OutgoingBubbleShape.tailDrop)
-                .background(
-                    background,
-                    in: OutgoingBubbleShape(cornerRadius: Self.corner, tail: side)
-                )
-                // No stroke around the fill. A border on a filled shape is a control's outline,
-                // and the fill already separates the turn from the ground in both appearances.
-                //
-                // Everything inside is told it is sitting on the accent fill, which is the same
-                // signal a selected sidebar row sends. `Chip`, `DiffStatLabel`, `RepoIcon` and
-                // `AttachmentChip` all read it and swap to the variant that survives the inversion,
-                // so a chip inside a user turn needs no knowledge of this view.
-                .environment(\.isOnEmphasizedSelection, true)
-                // And that the ground under them is dark, which on a light page it now is.
-                //
-                // This is not a stylistic flourish, it is what makes the text selectable in any
-                // useful sense. Selecting text paints `selectedTextBackgroundColor` BEHIND the glyphs
-                // and leaves the foreground exactly as it was: on the light ramp that colour is a pale
-                // blue, so dragging over a white sentence on this fill wrote it in white on near white
-                // and the selection was unreadable while it was being made. Measured off a probe of
-                // this exact bubble: the highlight comes out #BAD6FB and white on it is 1.5 to 1.
-                //
-                // Naming the scheme resolves every appearance-dependent colour inside the bubble on
-                // the dark ramp. The claim is honest rather than a trick: this bubble IS a dark
-                // surface whatever the page around it is doing. AppKit cannot read it, which is why
-                // the text view below is handed `Palette.bubbleTextSelection` as well.
-                .environment(\.colorScheme, .dark)
+                let copyText = copyText
+                let head = head
+                if !copyText.isEmpty {
+                    CopyButton(
+                        text: copyText,
+                        title: "Copy this prompt",
+                        isVisible: isBubbleHovered,
+                        size: 18,
+                        imageScale: .small
+                    )
+                    .padding(.trailing, TranscriptLayout.tight)
+                    .padding(.top, Self.padding.top)
+                }
+
+                VStack(alignment: side == .leading ? .leading : .trailing, spacing: TranscriptLayout.tight) {
+                    CappedWidth(width: maxWidth) {
+                        bubble(head: head).padding(Self.padding)
+                    }
+                    .padding(.bottom, OutgoingBubbleShape.tailDrop)
+                    .background(
+                        background,
+                        in: OutgoingBubbleShape(cornerRadius: Self.corner, tail: side)
+                    )
+                    // No stroke around the fill. A border on a filled shape is a control's outline,
+                    // and the fill already separates the turn from the ground in both appearances.
+                    //
+                    // Everything inside is told it is sitting on the accent fill, which is the same
+                    // signal a selected sidebar row sends. `Chip`, `DiffStatLabel`, `RepoIcon` and
+                    // `AttachmentChip` all read it and swap to the variant that survives the inversion,
+                    // so a chip inside a user turn needs no knowledge of this view.
+                    .environment(\.isOnEmphasizedSelection, true)
+                    // And that the ground under them is dark, which on a light page it now is.
+                    //
+                    // This is not a stylistic flourish, it is what makes the text selectable in any
+                    // useful sense. Selecting text paints `selectedTextBackgroundColor` BEHIND the glyphs
+                    // and leaves the foreground exactly as it was: on the light ramp that colour is a pale
+                    // blue, so dragging over a white sentence on this fill wrote it in white on near white
+                    // and the selection was unreadable while it was being made. Measured off a probe of
+                    // this exact bubble: the highlight comes out #BAD6FB and white on it is 1.5 to 1.
+                    //
+                    // Naming the scheme resolves every appearance-dependent colour inside the bubble on
+                    // the dark ramp. The claim is honest rather than a trick: this bubble IS a dark
+                    // surface whatever the page around it is doing. AppKit cannot read it, which is why
+                    // the text view below is handed `Palette.bubbleTextSelection` as well.
+                    .environment(\.colorScheme, .dark)
+
+                    // A stage past the first is only ever reached from a message too long for it.
+                    if foldsLongText, let onReveal, head != nil || stage > 0 {
+                        foldControls(head: head, reveal: onReveal)
+                    }
+                }
             }
+            // Placed with an offset by its own measured width: an `alignmentGuide` here was ignored
+            // in the real list and left the label on top of the bubble. Hidden until measured so it
+            // is never seen at its unshifted position.
+            .overlay(alignment: .topLeading) {
+                if let sentAt, isBubbleHovered || timeWidth > 0 {
+                    MessageTimeLabel(date: sentAt)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { timeWidth = $0 }
+                        .offset(x: -(timeWidth + TranscriptLayout.block))
+                        .opacity(isBubbleHovered && timeWidth > 0 ? 1 : 0)
+                        .padding(.top, Self.padding.top)
+                }
+            }
+            .animation(reduceMotion ? nil : Motion.hover, value: isBubbleHovered)
+            .contentShape(Rectangle())
+            .onHover { isBubbleHovered = $0 }
 
             if side == .leading { Spacer(minLength: Self.inset) }
         }
         .padding(.horizontal, TranscriptLayout.inset)
         .padding(.vertical, TranscriptLayout.inset)
+        .onDisappear { copyFlash.cancel() }
         .onChange(of: hovered) { _, chip in
             hoverTask?.cancel()
             guard let chip else {
@@ -173,11 +238,31 @@ struct UserTurnRowView: View {
         }
     }
 
+    private var copyText: String { SentTurn.withoutInstructions(text) }
+
+    private func foldControls(head: String?, reveal: @escaping (Int) -> Void) -> some View {
+        HStack(spacing: Metrics.gutter) {
+            if head != nil {
+                let whole = SentTurnPreview.cut(text, stage: stage + 1) == nil
+                Button(whole ? "Show all" : "Show more") { reveal(stage + 1) }
+                    .accessibilityLabel(whole ? "Show all of the message" : "Show more of the message")
+            }
+            if stage > 0 {
+                Button("Show less") { reveal(0) }
+                    .accessibilityLabel("Show less of the message")
+            }
+            Button(copyFlash.isShowing ? "Copied" : "Copy") { copyFlash.copy(copyText) }
+                .accessibilityLabel("Copy the whole message")
+        }
+        .linkButton()
+        .font(Typo.caption)
+    }
+
     /// The words and then the files, which is the order they were written in and the order the
     /// composer showed them in, except that up there the chips sat above the text because that is
     /// where the row of them lives. Here the sentence comes first: it is what the turn is about.
     @ViewBuilder
-    private var bubble: some View {
+    private func bubble(head: String?) -> some View {
         VStack(alignment: .leading, spacing: TranscriptLayout.block) {
             // A prompt of nothing but attachments is a turn in its own right, and an empty `Text`
             // above the chips would put a blank line inside the bubble.
@@ -195,7 +280,7 @@ struct UserTurnRowView: View {
                 // nothing at all. See the note on that type.
                 TranscriptTextView(
                     text: TranscriptLink.attributedString(
-                        sent: text,
+                        sent: head ?? text,
                         font: font,
                         // White, the same ink a selected row uses on the same fill. Measured 5.2
                         // to 1 on Spatie Blue, which passes AA for body text in both appearances.
@@ -218,6 +303,7 @@ struct UserTurnRowView: View {
                         previewing: { PromptAttachment.sent(path: $0).url(in: home.worktree) }
                     )
                 )
+                .id(allowedLinkSchemes)
                 .background { chipProbe }
             }
 
@@ -363,8 +449,8 @@ extension TranscriptLinkActions {
         copy.previewFile = preview
         // The identity moves with the closure, or a bubble that can open a file would compare
         // equal to the list's value that cannot, and the environment would never see the change.
-        if case let .workspace(id, pane) = identity {
-            copy.identity = .workspaceOpeningFiles(id, pane: pane)
+        if case let .workspace(id, pane, session) = identity {
+            copy.identity = .workspaceOpeningFiles(id, pane: pane, session: session)
         }
         return copy
     }

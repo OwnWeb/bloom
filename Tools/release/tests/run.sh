@@ -25,6 +25,12 @@ expect_equal() {
   if [ "$2" = "$3" ]; then ok "$1"; else no "$1: expected '$3', got '$2'"; fi
 }
 
+if python3 "$TOOLS/tests/retention.py"; then
+  ok "five-version release retention"
+else
+  no "five-version release retention"
+fi
+
 expect_fails() {
   local label=$1; shift
   if "$@" >/dev/null 2>&1; then no "$label: it succeeded and should not have"; else ok "$label"; fi
@@ -71,7 +77,7 @@ echo "version.sh"
 
 eval "$("$TOOLS/version.sh" v1.4.0)"
 expect_equal "a plain tag is a stable release" "$version $channel $prerelease" "1.4.0 stable 0"
-expect_equal "the build number continues after the history reset" "$build" "$((2132 + $(git rev-list --count HEAD)))"
+expect_equal "the build number follows the restored history" "$build" "$(git rev-list --count HEAD)"
 
 eval "$("$TOOLS/version.sh" v1.4.0-beta.1)"
 expect_equal "a semver prerelease tag goes to the beta channel" "$version $channel $prerelease" "1.4.0-beta.1 beta 1"

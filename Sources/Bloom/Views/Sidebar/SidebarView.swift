@@ -43,11 +43,15 @@ struct SidebarView: View {
     /// hidden project. See `ProjectVisibility.showsHiddenKey`, which the status bar's own menu
     /// binds to the same key, so the two views cannot disagree.
     @AppStorage(ProjectVisibility.showsHiddenKey) private var showsHiddenProjects = false
+    @AppStorage(ProjectVisibility.showsEmptyKey) private var showsEmptyProjects = false
 
     /// Which shape the pane is in: projects with their workspaces, or sections by what each
     /// workspace needs. A preference for the same reason hiding a project is one, and the status
     /// bar binds the same key so the two cannot disagree. See `SidebarGrouping`.
     @AppStorage(SidebarGrouping.storageKey) private var storedGrouping = SidebarGrouping.fallback.rawValue
+    @AppStorage(OnHoldOrder.storageKey) private var storedOnHoldOrder = OnHoldOrder.fallback.rawValue
+    @AppStorage(SidebarSectionOrder.storageKey)
+    private var storedSectionOrder = SidebarSectionOrder.fallback.rawValue
     @AppStorage(SidebarPreferences.showsDiffStatsKey)
     private var showsDiffStats = SidebarPreferences.showsDiffStatsByDefault
 
@@ -56,6 +60,13 @@ struct SidebarView: View {
     /// working, not a decision about how the app looks.
     @State private var foldedStatusGroups: Set<SidebarStatusGroup> = []
 
+    /// Folded until opened, so a glance at the pane shows only the work in progress. Window state,
+    /// like the status sections above.
+    @State private var isOnHoldFolded = true
+    /// The room below the content, which sets the gap that keeps On hold at the foot of the pane.
+    /// See `SidebarOnHoldGap`.
+    @State private var onHoldRoom = SidebarOnHoldRoom()
+
     /// Which workspaces have their subagent rows folded away. Held here because the rows it
     /// controls are built here, and open by default: see `SubagentDisclosure`.
     @State private var subagentDisclosure = SubagentDisclosure()
@@ -63,6 +74,7 @@ struct SidebarView: View {
     /// What the list itself thinks is selected. See the `onChange` pair below for why this is not
     /// bound straight to the model.
     @State private var listSelection: SidebarSelection?
+    @State private var projectToReveal: RepoID?
     /// Whether the list's table is the first responder, and whether its window is key. Only the
     /// edge on the selection reads these; the fill is the same either way. See
     /// `SidebarKeyboardFocus`.
@@ -141,37 +153,43 @@ struct SidebarView: View {
     @State private var childArrival = RowArrival<String>()
 
     var body: some View {
-        answering(observing(animating(list)))
+        answering(observing(pane))
+    }
+
+    /// A native sidebar list draws its last rows behind a bottom safe-area inset. Giving the
+    /// footer its own height keeps those rows out of its transparent controls when the list fills.
+    private var pane: some View {
+        VStack(spacing: 0) {
+            animating(list)
+            statusBar
+        }
+    }
+
+    private var statusBar: some View {
+        SidebarStatusBar(
+            filter: $filter,
+            onCreateWorkspace: { presentCreate(in: $0) },
+            onSelectProject: revealProject,
+            onStartProject: startProject,
+            note: reorderNote?.sentence
+        )
     }
 
     /// The list itself. `body` is four steps (this, `animating`, `observing` and `answering`)
     /// because the chain as one expression was past what the CI runner's type checker would
     /// finish in a release build: green on this Mac, red there, three times.
     private var list: some View {
-        List(selection: $listSelection) {
-            // No rows above the projects. Home and Ask Bloom were two here, with the pane's `+` on
-            // Home, and all three are buttons in the status bar now. See `SidebarDock`.
-            //
-            // One native section supplies the Projects heading's font and spacing. The rows
-            // stay in one ForEach so dragging still uses the same indices in `paneRows`.
-            //
-            // The heading is the project view's alone. The status view's headings are its own
-            // sections, and a "Projects" label over rows that are not grouped by project would be
-            // naming something that is not there. Starting a project is still one press away, on
-            // the projects button in the status bar, in both shapes, which is why the heading has
-            // no button of its own: it had one, and it was the same action twice in one pane.
-            if grouping == .projects {
-                Section {
-                    paneRowsList
-                } header: {
-                    Text("Projects")
-                        .bold()
-                        .accessibilityAddTraits(.isHeader)
+        ScrollViewReader { proxy in
+            List(selection: $listSelection) {
+                ForEach(topSections, id: \.rawValue) { section in
+                    if section == .work {
+                        workSection
+                    } else {
+                        conversationsSection
+                    }
                 }
-            } else {
-                Section { paneRowsList }
+                onHoldSection
             }
-        }
         // The native list owns row height, keyboard navigation and which row is selected. How the
         // selected row is drawn is `SidebarSelectionFill`'s, on each row, for the reason given there.
         //
@@ -182,17 +200,153 @@ struct SidebarView: View {
         // rows sideways. Reaching 28 means giving up `.listStyle(.sidebar)`, and with it the
         // selection above, keyboard navigation and the standard insets. Four points is not worth
         // that. Project rows use the list's own vertical insets too.
-        .listStyle(.sidebar)
-        .confirmation($stoppingCrew) { pending in
-            Confirmation(
-                title: "Stop \(pending.name)?",
-                message: Self.crewStopMessage,
-                confirmLabel: "Stop",
-                cancelLabel: "Keep Working"
-            )
-        } onConfirm: { pending in
-            Task { await stop(pending) }
+            .listStyle(.sidebar)
+            // A gap above On hold means the content fits, so there is nothing to scroll. Without
+            // this, resizing the window flashed a scroller for the turn the gap takes to follow.
+            .scrollIndicators(onHoldRoom.gap > 0 ? .never : .automatic)
+            .animation(reduceMotion ? nil : Motion.pane, value: storedSectionOrder)
+            .confirmation($stoppingCrew) { pending in
+                Confirmation(
+                    title: "Stop \(pending.name)?",
+                    message: Self.crewStopMessage,
+                    confirmLabel: "Stop",
+                    cancelLabel: "Keep Working"
+                )
+            } onConfirm: { pending in
+                Task { await stop(pending) }
+            }
+            .onChange(of: projectToReveal) { _, _ in scrollToProject(proxy) }
+            .onChange(of: paneRows.map(\.id)) { _, _ in scrollToProject(proxy) }
         }
+    }
+
+    @ViewBuilder
+    private var workSection: some View {
+        if grouping == .projects, !groups.isEmpty {
+            Section {
+                sectionHeader(for: .work, title: "Projects")
+                    .selectionDisabled()
+                paneRowsList
+            }
+        } else if grouping == .status {
+            Section {
+                sectionHeader(for: .work, title: "Workspaces")
+                    .selectionDisabled()
+                paneRowsList
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var conversationsSection: some View {
+        if filter == .all {
+            Section {
+                HStack {
+                    Text("Conversations")
+                        .font(Typo.label)
+                        .fontWeight(.semibold)
+                        .foregroundStyle(Palette.textSecondary)
+                        .reorderableSection(.conversations, order: $storedSectionOrder)
+                    Spacer()
+                    Button("New conversation", systemImage: "plus") {
+                        NotificationCenter.default.post(name: .bloomNewConversationWorkspace, object: nil)
+                    }
+                    .labelStyle(.iconOnly)
+                    .font(Typo.label)
+                    .frame(width: Metrics.headerButton.width, height: Metrics.headerButton.height)
+                    .buttonStyle(.plain)
+                }
+                .accessibilityAddTraits(.isHeader)
+                .selectionDisabled()
+
+                ForEach(app.ask.railConversations, id: \.id) { chat in
+                    ConversationSidebarRow(chat: chat)
+                        .tag(SidebarSelection.conversation(chat.id))
+                        .sidebarSelection(selectionStyle(for: .conversation(chat.id)))
+                }
+                .onMove { offsets, destination in
+                    Task { await app.ask.reorderConversations(from: offsets, to: destination) }
+                }
+            }
+        }
+    }
+
+    /// Last whatever the order of the two above, because it holds what was put away. No `onMove`:
+    /// a workspace on hold has left its project's order, and gets its place back when it returns.
+    @ViewBuilder
+    private var onHoldSection: some View {
+        let count = onHoldCount
+        if count > 0 {
+            Section {
+                SidebarOnHoldHeader(count: count, isFolded: isOnHoldFolded) {
+                    toggleOnHold(rowCount: heldRows.count)
+                }
+                // Outside the button, so the gap is not something to click.
+                .padding(.top, onHoldRoom.gap)
+                .selectionDisabled()
+                if !isOnHoldFolded {
+                    ForEach(heldRows) { row in
+                        switch row.kind {
+                        case .workspace(let workspace, let projectName):
+                            workspaceRow(workspace, projectName: projectName)
+                        case .conversation(let chat):
+                            ConversationSidebarRow(chat: chat)
+                                .tag(SidebarSelection.conversation(chat.id))
+                                .sidebarSelection(selectionStyle(for: .conversation(chat.id)))
+                                .moveDisabled(true)
+                        case .separator(_, let title):
+                            SidebarProjectSeparatorRow(title: title)
+                                .selectionDisabled()
+                                .moveDisabled(true)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Only under the All filter, like the Conversations section they were taken from.
+    private var heldConversations: [Session] {
+        filter == .all ? app.ask.heldConversations : []
+    }
+
+    private var heldRows: [SidebarHeldRow] {
+        let workspaces = groups.flatMap { group in
+            group.onHold.map {
+                SidebarHeldRow(kind: .workspace($0, projectName: group.repo.name), name: $0.name, heldAt: $0.onHoldAt)
+            }
+        }
+        let conversations = heldConversations.map {
+            SidebarHeldRow(kind: .conversation($0), name: app.ask.title(for: $0), heldAt: app.ask.conversationHolds[$0.id])
+        }
+        return SidebarHeldRow.separated(OnHoldOrder(stored: storedOnHoldOrder).sorted(
+            workspaces + conversations, name: \.name, heldAt: \.heldAt
+        ))
+    }
+
+    private var onHoldCount: Int {
+        groups.reduce(0) { $0 + $1.onHold.count } + heldConversations.count
+    }
+
+    private func sectionHeader(for section: SidebarTopSection, title: String) -> some View {
+        HStack {
+            Text(title)
+                .font(Typo.label)
+                .fontWeight(.semibold)
+                .foregroundStyle(Palette.textSecondary)
+                .reorderableSection(section, order: $storedSectionOrder)
+            Spacer()
+        }
+        .padding(.trailing, Metrics.inset + Metrics.spacingWide)
+        .accessibilityAddTraits(.isHeader)
+    }
+
+    private var sectionOrder: SidebarSectionOrder {
+        SidebarSectionOrder(rawValue: storedSectionOrder) ?? .fallback
+    }
+
+    private var topSections: [SidebarTopSection] {
+        sectionOrder == .conversationsFirst ? [.conversations, .work] : [.work, .conversations]
     }
 
     /// The motion keyed to the list's values, one step of `body`. See `list`.
@@ -225,6 +379,9 @@ struct SidebarView: View {
         // pending and stored workspaces share an id, so finishing a create does not reinsert it.
         .animation(workspaceMotion, value: workspaceIdentities)
         .animation(workspaceMotion, value: statusArrangement)
+        // Project-free conversations are drawn outside `paneRows`, so workspace membership never
+        // changes when one is archived. Key their membership to the same row-removal curve.
+        .animation(workspaceMotion, value: conversationIdentities)
         // A subagent's row leaving when its work is done, which is another insertion or removal
         // and so another reflow, at the one length this pane confirms anything in.
         //
@@ -268,16 +425,6 @@ struct SidebarView: View {
                 recentProjects: recentProjects
             )
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            SidebarStatusBar(
-                filter: $filter,
-                onCreateWorkspace: { presentCreate(in: $0) },
-                onNewWorkspace: { presentCreate(in: nil) },
-                onStartProject: startProject,
-                recentProjects: recentProjects,
-                note: reorderNote?.sentence
-            )
-        }
     }
 
     /// What the pane listens to: the model's changes, the filter, the selection and the menu bar.
@@ -294,6 +441,9 @@ struct SidebarView: View {
             hasSettled = true
         }
         .onChange(of: app.repos, initial: true) { _, _ in regroup() }
+        .task(id: app.isLoaded) {
+            if app.isLoaded { await app.ask.open() }
+        }
         .onChange(of: app.workspaces) { _, _ in regroup() }
         // The whole run changes shape, and nothing in it counts as having arrived: every row was
         // already on screen a moment ago, in another order. See the filter's own change below.
@@ -350,7 +500,9 @@ struct SidebarView: View {
             regroup(rescoped: !ProjectVisibilityMotion.filterToggle(reduceMotion: reduceMotion)
                 .fadesArrivals)
         }
+        .onChange(of: showsEmptyProjects) { _, _ in reflow() }
         .onChange(of: listSelection) { _, selected in
+            app.highlightSidebarSelection(selected)
             if selected == nil { listSelection = app.selection }
         }
         .background {
@@ -366,6 +518,14 @@ struct SidebarView: View {
                 listHasKeyboard = hasKeyboard
                 windowIsKey = isKey
             }
+            .allowsHitTesting(false)
+        }
+        .background {
+            SidebarOnHoldGap(
+                gap: onHoldRoom.gap,
+                isShown: onHoldCount > 0,
+                isFolded: isOnHoldFolded
+            ) { onHoldRoom = $0 }
             .allowsHitTesting(false)
         }
         // Delete on a selected row, which every Mac list that can delete binds and which
@@ -443,6 +603,7 @@ struct SidebarView: View {
         case .project(let group):
             RepoHeaderRow(
                 repo: group.repo,
+                isFirstProject: groups.first?.id == group.id,
                 hasUnreadWork: group.hasUnreadWork,
                 workspaceCount: group.workspaces.count,
                 onCreateWorkspace: presentCreate
@@ -460,6 +621,10 @@ struct SidebarView: View {
             )
             .selectionDisabled()
             .moveDisabled(true)
+        case .projectSeparator(_, let title, _):
+            SidebarProjectSeparatorRow(title: title)
+                .selectionDisabled()
+                .moveDisabled(true)
         case .workspace(let workspace, let projectName):
             workspaceRow(workspace, projectName: projectName)
         case .crew(let member, let workspaceID, _):
@@ -521,6 +686,13 @@ struct SidebarView: View {
         reflow()
     }
 
+    /// The rows and the gap move in one update and without animation. Animated, or with the gap
+    /// left to the probe a turn later, the heading jumped after the rows had already moved.
+    private func toggleOnHold(rowCount: Int) {
+        onHoldRoom = onHoldRoom.adding(rows: isOnHoldFolded ? rowCount : -rowCount)
+        isOnHoldFolded.toggle()
+    }
+
     private func toggleFold(_ group: SidebarStatusGroup) {
         if foldedStatusGroups.remove(group) == nil { foldedStatusGroups.insert(group) }
         reflow()
@@ -548,6 +720,10 @@ struct SidebarView: View {
     /// Membership only, so renames, reordering and status updates do not trigger visibility motion.
     private var projectIdentities: Set<RepoID> {
         Set(groups.map(\.id))
+    }
+
+    private var conversationIdentities: Set<SessionID> {
+        Set(app.ask.railConversations.map(\.id))
     }
 
     /// Hidden projects still on screen, whose headers dim when "Show hidden projects" is on.
@@ -661,6 +837,7 @@ struct SidebarView: View {
         case .projects:
             return SidebarPaneRow.rows(
                 groups,
+                showingEmptyProjects: showsEmptyProjects,
                 crew: app.crew(of:),
                 subagents: app.subagents(of:),
                 pending: pending(in:),
@@ -682,7 +859,8 @@ struct SidebarView: View {
             }
             return SidebarStatusRows.rows(
                 listing: listing,
-                projectName: { names[$0] ?? "" },
+                // A create can be under way in a project the pane is hiding, which is in no group.
+                projectName: { id in names[id] ?? app.repos.first { $0.id == id }?.name ?? "" },
                 folded: foldedStatusGroups,
                 crew: app.crew(of:),
                 subagents: app.subagents(of:),
@@ -690,6 +868,24 @@ struct SidebarView: View {
                 showsSubagents: subagentDisclosure.shows
             )
         }
+    }
+
+    private func revealProject(_ repo: Repo) {
+        filter = .all
+        storedGrouping = SidebarGrouping.projects.rawValue
+        if repo.hidden { showsHiddenProjects = true }
+        if !app.workspaces.contains(where: { $0.repoID == repo.id }) {
+            showsEmptyProjects = true
+        }
+        projectToReveal = repo.id
+    }
+
+    private func scrollToProject(_ proxy: ScrollViewProxy) {
+        guard let id = projectToReveal else { return }
+        let rowID = "project:" + id.rawValue
+        guard paneRows.contains(where: { $0.id == rowID }) else { return }
+        proxy.scrollTo(rowID, anchor: .center)
+        projectToReveal = nil
     }
 
     /// What one workspace amounts to, which is the same verdict its row's mark is drawn from.
@@ -732,7 +928,7 @@ struct SidebarView: View {
             break
 
         case .project(let id, let offset):
-            let visible = groups.map(\.id)
+            let visible = SidebarReorder.visibleProjects(in: paneRows.map(\.identity))
             Task { await app.reorderProjects(id: id, visible: visible, to: offset) }
 
         case .workspace(let projectID, let offsets, let offset, let landedOutside):
@@ -818,9 +1014,12 @@ struct SidebarView: View {
     }
 
     /// Whether this workspace has a row in the pane right now, rather than being filtered out or
-    /// folded away inside a project.
+    /// folded away inside a project or On hold.
     private func isDrawn(_ workspace: Workspace) -> Bool {
-        paneRows.contains { row in
+        if workspace.onHold {
+            return !isOnHoldFolded && groups.contains { $0.onHold.contains { $0.id == workspace.id } }
+        }
+        return paneRows.contains { row in
             guard case .workspace(let shown, _) = row else { return false }
             return shown.id == workspace.id
         }
@@ -843,10 +1042,6 @@ struct SidebarView: View {
             workspace: workspace,
             arrival: arrival,
             projectName: projectName,
-            // Only the status view, where no header above the row says which project this is.
-            trailingRepo: grouping == .status
-                ? app.repos.first { $0.id == workspace.repoID }
-                : nil,
             isShowingSubagents: subagentDisclosure.shows(workspace.id),
             onToggleSubagents: { toggleSubagents(workspace.id) },
             showsDiffStats: showsDiffStats,
@@ -873,7 +1068,7 @@ struct SidebarView: View {
     // No empty state of its own. With no projects, Home in the middle of the window already says
     // so and carries the button that starts one, and a second "No projects yet" with a second
     // Start a project button in the sidebar was the same call to action printed twice on first
-    // run. The Projects heading's `+` and the status bar's projects button are still here.
+    // run. The Projects heading's `+` and the status bar's project browser are still here.
 
     // MARK: - Actions
 
@@ -990,6 +1185,8 @@ struct SidebarToolbar: ToolbarContent {
     var onCreateWorkspace: (Repo) -> Void
     var recentProjects: [Repo]
 
+    @Environment(\.colorScheme) private var colorScheme
+
     var body: some ToolbarContent {
         if !isFolded {
             // Pushes the pair to the sidebar's trailing edge. Without it they sat against the
@@ -1008,7 +1205,10 @@ struct SidebarToolbar: ToolbarContent {
                     Label("New", systemImage: "plus")
                 }
                 .menuIndicator(.hidden)
-                .help("New workspace or project")
+                .help("New workspace, project or conversation")
+                // AppKit draws a toolbar menu's label once, so switching appearance left a white
+                // `+` on a light title bar. A new identity per scheme makes it draw again.
+                .id(colorScheme)
 
                 SidebarToggleButton()
             }

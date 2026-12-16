@@ -23,11 +23,15 @@ import SwiftUI
 ///
 /// - `app` for `ToolRowHeader`, `UserTurnRowView`, `ReviewTurnChips` and `WorkspaceEventsView`,
 ///   each of which asks the model something about the workspace the row belongs to.
+/// - `conversation`, the one selection every text view in the transcript joins when Select All is
+///   pressed. An identity like the two objects below.
 /// - `hoverHost` and `bubbleWidth`, the two objects above. Identities, never values, so handing
 ///   them down costs a row nothing: see the headers of both.
 /// - `linkActions` for what a link inside a row's markdown does when it is pressed or chosen from
 ///   a menu. Equatable on its values, which is what keeps a fresh struct per pass from counting
 ///   as a change.
+/// - `table` for `CodeBlockView`, which warns it before a preview changes the row's height, so
+///   the button stays under the pointer.
 /// - `fontScale`, `chatFont` and `chatLineHeight`, set by `ChatPaneView` from the reader's own
 ///   appearance settings. Nothing under a row reads a setting; they all read these.
 /// - `reduceMotion`, which is the one value here that is carried and **not** applied.
@@ -47,10 +51,15 @@ struct TranscriptRowEnvironment: Equatable {
     let app: AppModel
     let hoverHost: TranscriptHoverHost
     let bubbleWidth: TranscriptBubbleWidth
+    let conversation: TranscriptConversationSelection
     let linkActions: TranscriptLinkActions
+    let table: TranscriptTableController
     let fontScale: CGFloat
     let chatFont: ChatFont
     let lineHeight: ChatLineHeight
+    /// Also part of the height cache measure, since the pane can stay the same width while
+    /// paragraphs and the centred conversation column change width independently.
+    var chatMeasures: ChatWidth.Measures = ChatWidth.comfortable.measures()
     let reduceMotion: Bool
 
     /// Identity for the three objects and value for the rest.
@@ -63,10 +72,13 @@ struct TranscriptRowEnvironment: Equatable {
         lhs.app === rhs.app
             && lhs.hoverHost === rhs.hoverHost
             && lhs.bubbleWidth === rhs.bubbleWidth
+            && lhs.conversation === rhs.conversation
             && lhs.linkActions == rhs.linkActions
+            && lhs.table === rhs.table
             && lhs.fontScale == rhs.fontScale
             && lhs.chatFont == rhs.chatFont
             && lhs.lineHeight == rhs.lineHeight
+            && lhs.chatMeasures == rhs.chatMeasures
             && lhs.reduceMotion == rhs.reduceMotion
     }
 
@@ -98,15 +110,22 @@ struct TranscriptRowEnvironment: Equatable {
     }
 }
 
+extension EnvironmentValues {
+    @Entry var transcriptTable: TranscriptTableController?
+}
+
 extension View {
     /// Puts a hosted transcript row back in the environment its pane would have given it.
     func transcriptRowEnvironment(_ values: TranscriptRowEnvironment) -> some View {
         environment(values.app)
             .environment(\.transcriptHoverHost, values.hoverHost)
             .environment(\.transcriptBubbleWidth, values.bubbleWidth)
+            .environment(\.transcriptConversationSelection, values.conversation)
             .markdownLinkActions(values.linkActions)
+            .environment(\.transcriptTable, values.table)
             .environment(\.fontScale, values.fontScale)
             .environment(\.chatFont, values.chatFont)
             .environment(\.chatLineHeight, values.lineHeight)
+            .environment(\.chatMeasures, values.chatMeasures)
     }
 }

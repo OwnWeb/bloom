@@ -54,6 +54,15 @@ final class AppModel {
     /// start one.
     @ObservationIgnored private(set) var bridge: BridgeServer?
 
+    /// Optional browser access is local to this app instance and disabled until explicitly enabled.
+    @ObservationIgnored var localWebServer: LocalWebServer?
+    var localWebEnabled = UserDefaults.standard.bool(forKey: "localWeb.enabled")
+    var localWebAddress: String?
+    var localWebToken: String?
+    var localWebError: String?
+    @ObservationIgnored var localWebConnectTicket: (value: String, expiresAt: Date)?
+    @ObservationIgnored var localWebUploads: [SessionID: [LocalWebUpload]] = [:]
+
     private(set) var repos: [Repo] = []
     private(set) var workspaces: [Workspace] = [] {
         didSet { updateInspectorPresentation() }
@@ -69,6 +78,9 @@ final class AppModel {
     /// What each provider said about the account on the last ask: its plan and, for Codex, its
     /// balances. In memory rather than in the store, for the reason `AgentAccount` gives.
     private(set) var accounts: [AgentKind: AgentAccount] = [:]
+    /// Readings for the separate homes configured in Settings > Agents: the menu shows them, and a
+    /// chat running under one of them decides its limit resume and account switch on them.
+    private(set) var profileUsage: [ProfileUsage] = []
 
     /// Selecting a workspace is the moment its live model should come into existence, rather than
     /// the moment some view body happens to ask for it. Doing it here keeps model creation out of
@@ -80,6 +92,9 @@ final class AppModel {
             // sidebar row can arrive here again, and without this guard it writes defaults,
             // rebuilds the subagent rows and starts another settings read for no state change.
             guard newValue != storedSelection else { return }
+            recordNavigationDeparture()
+            defer { recordNavigation() }
+            highlightedSidebarSelection = nil
             if let id = newValue.workspaceID, id != storedSelection.workspaceID {
                 SwitchTrace.begin(workspaceID: id)
             }
@@ -114,10 +129,40 @@ final class AppModel {
 
     private var storedSelection: SidebarSelection = .home
 
-    /// The current workspace column and the one immediately before it, in stable structural order.
+    /// Back and Forward over `selection` and each workspace's tab. Observed, so the toolbar's
+    /// buttons grey themselves; written only by `AppModel+NavigationHistory`.
+    var navigationHistory = NavigationHistory()
+    /// Set while Back or Forward puts the window back, so that move is not recorded as a visit.
+    @ObservationIgnored var isRestoringNavigation = false
+
+    /// The row the sidebar has highlighted while its display-link activation is pending.
+    /// Menu shortcuts must follow that row, not the workspace the centre column is still showing.
+    private var highlightedSidebarSelection: SidebarSelection?
+
+    func highlightSidebarSelection(_ selection: SidebarSelection?) {
+        guard let selection, selection != storedSelection else {
+            highlightedSidebarSelection = nil
+            return
+        }
+        if let id = selection.workspaceID,
+           let workspace = workspaces.first(where: { $0.id == id }) {
+            _ = model(for: workspace)
+        }
+        highlightedSidebarSelection = selection
+    }
+
+    /// The model used by menu commands during the sidebar's brief selection animation.
+    var shortcutModel: WorkspaceModel? {
+        guard let highlightedSidebarSelection else { return selectedModel }
+        guard let id = highlightedSidebarSelection.workspaceID,
+              workspaces.contains(where: { $0.id == id }) else { return nil }
+        return workspaceModels[id]
+    }
+
+    /// Recently visited workspace columns, in stable structural order.
     ///
     /// Unlike `workspaceModels`, this is observed because `DetailColumn` uses membership to keep
-    /// two distinct SwiftUI and AppKit view trees alive. The models themselves remain outside
+    /// distinct SwiftUI and AppKit view trees alive. The models themselves remain outside
     /// observation, so a transcript update in one workspace still invalidates only its own tree.
     private(set) var retainedWorkspaceIDs: [WorkspaceID] = []
     @ObservationIgnored private var workspaceColumnRecency: [WorkspaceID] = []
@@ -128,7 +173,12 @@ final class AppModel {
     /// property, not every row in the transcript beneath an environment value.
     private func updateRetainedWorkspaces(for selection: SidebarSelection) {
         if let id = selection.workspaceID {
-            workspaceColumnRecency = WorkspaceColumnCache.visiting(id, in: workspaceColumnRecency)
+            workspaceColumnRecency = WorkspaceColumnCache.visiting(
+                id, in: workspaceColumnRecency,
+                capacity: WorkspaceColumnCache.capacity(
+                    stated: UserDefaults.standard.integer(forKey: WorkspaceColumnCache.capacityKey)
+                )
+            )
             let retained = WorkspaceColumnCache.stableMembers(
                 retainedWorkspaceIDs, from: workspaceColumnRecency
             )
@@ -167,6 +217,13 @@ final class AppModel {
     // MARK: - Remembering where you were
 
     private static let lastWorkspaceKey = "sidebar.lastWorkspaceID"
+
+    /// Mail is app-wide, so a link opened in Bloom uses the workspace the reader last visited.
+    var lastSelectedWorkspace: Workspace? {
+        guard let id = UserDefaults.standard.string(forKey: Self.lastWorkspaceKey).map(WorkspaceID.init)
+        else { return nil }
+        return workspaces.first { $0.id == id }
+    }
 
     /// Only a workspace is worth remembering. Home and Search are where you go when you are
     /// looking for something, so reopening on them would be reopening on a question rather than
@@ -245,6 +302,17 @@ final class AppModel {
     /// Non-nil while an archive is waiting for the user to confirm that the work it would destroy
     /// really is expendable. RootView presents the confirmation from this.
     var pendingArchive: ArchiveRequest?
+    /// Non-nil after an archive script failed, while the owner decides between keeping the
+    /// workspace and archiving it without the script. RootView presents it.
+    var pendingScriptFailure: ScriptFailureRequest?
+    /// A project just added with remotes on both GitHub and GitLab. RootView asks which one it
+    /// uses. See `ForgeResolver.offersBoth`.
+    var forgeQuestion: Repo? {
+        // A dialog dismissed without its buttons must still let `askForgeIfBoth` return.
+        didSet { if forgeQuestion == nil { Task { self.answerForgeQuestion(nil) } } }
+    }
+    /// Resumed once `forgeQuestion` is answered, so the create window can wait for it.
+    @ObservationIgnored var forgeQuestionAnswered: CheckedContinuation<Void, Never>?
     /// The transcript half of a search, one row per workspace. Held here rather than in `HomeView`
     /// for the same reason `homeFilter` is: the pane is destroyed and rebuilt every time the
     /// selection leaves Home, and a result list that had to be fetched again on the way back would
@@ -308,6 +376,7 @@ final class AppModel {
     /// for reading through `model(for:)`; what widening costs is the write, and the two writers
     /// outside this file both destroy a model whose workspace has genuinely gone.
     @ObservationIgnored var workspaceModels: [WorkspaceID: WorkspaceModel] = [:]
+    @ObservationIgnored let baseBranchChanges = BaseBranchChangeQueue()
 
     /// The conversation that belongs to Bloom rather than to a workspace. See `AskModel`.
     ///
@@ -368,19 +437,59 @@ final class AppModel {
     /// One booking per workspace. A second call from the same agent overwrites the first rather
     /// than queueing behind it, because both name the same worktree and the later one is the one
     /// with the fresher chat behind it.
-    private var archiveBookings: [WorkspaceID: SessionID] = [:]
+    private var archiveBookings: [WorkspaceID: (sessionID: SessionID, review: Bool, reason: String?)] = [:]
 
     /// Books a workspace to be archived once the asking chat's turn has ended.
-    func bookArchive(of id: WorkspaceID, after sessionID: SessionID) {
-        archiveBookings[id] = sessionID
+    func bookArchive(
+        of id: WorkspaceID, after sessionID: SessionID, review: Bool = false, reason: String? = nil
+    ) {
+        archiveBookings[id] = (sessionID, review, reason)
     }
 
     /// Takes the booking back, if there is one and this is the chat it was waiting on. Answers
-    /// whether the caller now owns it, so a booking cannot be acted on twice.
-    func takeArchiveBooking(of id: WorkspaceID, endedIn sessionID: SessionID) -> Bool {
-        guard archiveBookings[id] == sessionID else { return false }
+    /// what was asked for, or nil if this turn has no booking, so it cannot be acted on twice.
+    func takeArchiveBooking(
+        of id: WorkspaceID, endedIn sessionID: SessionID
+    ) -> (review: Bool, reason: String?)? {
+        guard let booking = archiveBookings[id] else { return nil }
+        guard booking.sessionID == sessionID else {
+            // Usually a crew member finishing before the chat that asked, which is not a fault, so
+            // a log line rather than a notice: it is what tells a booking still waiting apart from
+            // one that was never made when an archive the agent announced does not happen.
+            Log.archive.info(
+                "a turn ended in workspace \(id.rawValue, privacy: .public), whose archive waits on another chat"
+            )
+            return nil
+        }
         archiveBookings[id] = nil
+        return (booking.review, booking.reason)
+    }
+
+    /// Workspaces whose own agent asked to be put on hold, keyed to the chat whose turn has to end
+    /// first, exactly as `archiveBookings` is. See `WorkspaceHoldTool`.
+    private var holdBookings: [WorkspaceID: SessionID] = [:]
+
+    /// Books the hold, or withdraws it when `sessionID` is nil.
+    func bookHold(of id: WorkspaceID, after sessionID: SessionID?) {
+        holdBookings[id] = sessionID
+    }
+
+    func takeHoldBooking(of id: WorkspaceID, endedIn sessionID: SessionID) -> Bool {
+        guard holdBookings[id] == sessionID else { return false }
+        holdBookings[id] = nil
         return true
+    }
+
+    /// Chats that asked `chat_close` to close themselves once their turn ends. Keyed by chat
+    /// because two chats in one workspace can each ask. See `AppModel.closeChatIfRequested`.
+    private var chatCloseBookings: Set<SessionID> = []
+
+    func bookChatClose(_ sessionID: SessionID) {
+        chatCloseBookings.insert(sessionID)
+    }
+
+    func takeChatCloseBooking(_ sessionID: SessionID) -> Bool {
+        chatCloseBookings.remove(sessionID) != nil
     }
 
     /// Workspaces the owner has asked for whose worktree is still being cut.
@@ -457,6 +566,9 @@ final class AppModel {
     private var sessionObservationTask: Task<Void, Never>?
     private var quotaObservationTask: Task<Void, Never>?
     private var workspaceMessageObservationTask: Task<Void, Never>?
+    @ObservationIgnored var changedLimitResumes: Set<SessionID> = []
+    @ObservationIgnored var limitResumeWriteTask: Task<Void, Never>?
+    @ObservationIgnored private var limitResumeRestoreTask: Task<Void, Never>?
 
     /// Moves on every write to `workspace_messages`, so a `workspace_say` bubble in the chat that
     /// sent it re-reads whether the message is still queued. A counter rather than the rows, because
@@ -464,6 +576,9 @@ final class AppModel {
     /// `WorkspaceMessageSentRowView`.
     private(set) var workspaceMessagesRevision = 0
     private var quotaPollTask: Task<Void, Never>?
+    private var profileQuotaTask: Task<Void, Never>?
+    private var accountProfilesTask: Task<Void, Never>?
+    private var lastProfileQuotaAskAt: Date?
     /// When the one asker last went out, and whether it is still out. Together they are what
     /// makes it one asker: every route into `askForQuotas` reads both, so a background poll, a
     /// menu opening and ten workspaces all collapse into a single question per interval.
@@ -473,6 +588,15 @@ final class AppModel {
     private(set) var lastQuotaAskAt: Date?
     private(set) var isAskingForQuotas = false
     private var identityTask: Task<Void, Never>?
+
+    /// GitLab accounts once the launch's identity lookup has finished, which can be after a
+    /// settings pane has already opened.
+    func gitLabAccounts() async -> [String: String] {
+        await identityTask?.value
+        // Read again on every visit: a sign in may have happened in a terminal since launch.
+        if GitLab.isInstalled { await GitLabIdentity.resolve(force: true) }
+        return GitLabIdentity.usernames
+    }
     /// The launch sweep for project icons. Not private, because the work it does is in
     /// `AppModel+ProjectIcons.swift`, and outside observation because nothing draws from it.
     @ObservationIgnored var iconSearchTask: Task<Void, Never>?
@@ -506,6 +630,8 @@ final class AppModel {
             Log.launchStep("store open")
             self.store = store
             ComposerModelCatalog.shared.configure(store: store)
+            // For the automatic router; in the background, so nothing at launch waits for it.
+            AgentAvailability.shared.configure(store: store)
             self.manager = WorkspaceManager(store: store)
             try await store.resetRunningSessions()
             try await store.recoverDeliveryClaims()
@@ -566,7 +692,11 @@ final class AppModel {
             // check it against. Before `isLoaded`, so the window never paints Home first and then
             // jumps to the workspace.
             restoreLastSelection()
+            // Home was never shown when restoring a workspace, so it is not a Back destination.
+            navigationHistory = NavigationHistory()
+            recordNavigation()
             isLoaded = true
+            startLocalWebIfEnabled()
             let blocking = Int(Date().timeIntervalSince(began) * 1000)
             Log.launch.info("window usable after \(blocking, privacy: .public)ms")
             Log.launchStep("loaded")
@@ -586,13 +716,21 @@ final class AppModel {
 
         // Held so quitting takes it with us: it is a `gh` subprocess with a ten second timeout,
         // and `Shell.run` terminates the child when its task is cancelled.
-        identityTask = Task { await GitHubIdentity.resolve() }
+        identityTask = Task {
+            await GitHubIdentity.resolve()
+            await GitLabIdentity.resolve()
+        }
         startBackgroundRefresh()
         startObservingStore()
         startObservingSessions()
         startObservingWorkspaceMessages()
         startObservingQuotas()
         startPollingQuotas()
+        startObservingAccountProfiles()
+        // After the poll has started, because a restored wait goes on a usage reading.
+        limitResumeRestoreTask = Task { await restoreLimitResumes() }
+        // Looks for a Mailpit and keeps the app-wide Mail destination fed.
+        Mailbox.shared.start()
         // After the bridge is bound, because it is the bridge that says what the entry should
         // point at, and nothing waits for it. See `startOwnerRegistrationRepair`.
         startOwnerRegistrationRepair()
@@ -680,6 +818,8 @@ final class AppModel {
     /// a login shell keeps running, all reparented to launchd. Worse, the next launch marks those
     /// sessions idle and happily resumes them, which puts two `claude` processes on one session.
     func shutdownEverything() async {
+        limitResumeRestoreTask?.cancel()
+        limitResumeRestoreTask = nil
         refreshTask?.cancel()
         refreshTask = nil
         worktreeWatcher.stop()
@@ -693,6 +833,10 @@ final class AppModel {
         workspaceMessageObservationTask = nil
         quotaPollTask?.cancel()
         quotaPollTask = nil
+        profileQuotaTask?.cancel()
+        profileQuotaTask = nil
+        accountProfilesTask?.cancel()
+        accountProfilesTask = nil
         identityTask?.cancel()
         identityTask = nil
         iconSearchTask?.cancel()
@@ -702,6 +846,8 @@ final class AppModel {
         // held in memory precisely so nothing outlives the launch that minted it.
         bridge?.stop()
         bridge = nil
+        localWebServer?.stop()
+        localWebServer = nil
 
         let models = Array(workspaceModels.values)
         // Signal every agent first, so the SIGTERM escalations all run at the same time rather than
@@ -717,6 +863,7 @@ final class AppModel {
         for model in models { await model.shutdown() }
         await storedAsk?.shutdown()
         await terminals
+        await limitResumeWriteTask?.value
     }
 
     func reload() async {
@@ -753,6 +900,7 @@ final class AppModel {
             // `refreshDiffStats` has compared before assigning all along; this is the same rule in
             // the other place that publishes.
             let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            releaseIdleAgents(of: WorkspaceOnHoldMark.newlyHeld(from: workspaces, to: reconciled))
             // A project added, removed, hidden or unhidden takes rows out of the sidebar or puts
             // them in, and the curve has to be on this write for the list to play it: keyed to a
             // value in the sidebar, the rows went in a single frame. Both lists go in the one
@@ -798,6 +946,9 @@ final class AppModel {
             for workspace in workspaces {
                 CenterTabStore.shared.load(workspaceID: workspace.id)
                 if let existing = workspaceModels[workspace.id], existing.workspace != workspace {
+                    if existing.workspace.path != workspace.path {
+                        existing.invalidateFileTree(keepListing: false)
+                    }
                     existing.workspace = workspace
                 }
             }
@@ -849,6 +1000,31 @@ final class AppModel {
         }
     }
 
+    /// A turn's report, written to the login that ran the turn. See `QuotaOwner`.
+    func recordQuotas(_ reported: [AgentQuota], owner: QuotaOwner) async {
+        switch owner {
+        case .system:
+            await recordQuotas(reported)
+        case .profile(let id):
+            let updated = ProfileUsage.recording(reported, for: id, in: profileUsage)
+            if updated != profileUsage { profileUsage = updated }
+        }
+    }
+
+    func quotas(for owner: QuotaOwner) -> [AgentQuota] {
+        owner.quotas(system: quotas, profiles: profileUsage)
+    }
+
+    /// Every login of `kind` a chat could move to, as last read. See `AccountSwitch`.
+    func accountReadings(for kind: AgentKind) -> AccountReadings {
+        let system = quotas.filter { $0.provider == kind }
+        return AccountReadings(
+            system: system,
+            isSystemSignedIn: accounts[kind] != nil || !system.isEmpty,
+            profiles: profileUsage.filter { $0.profile.kind == kind }
+        )
+    }
+
     func reloadQuotas() async {
         guard let store else { return }
         let loaded = (try? await store.quotas()) ?? []
@@ -874,8 +1050,9 @@ final class AppModel {
     /// what a panel opened in the first second of a launch, or on a database that would not open,
     /// used to show.
     func refreshQuotas(after gap: TimeInterval = QuotaPollSchedule.interval) async {
-        guard store != nil,
-              !isAskingForQuotas,
+        guard let store else { return }
+        refreshProfileQuotas(store: store, after: gap)
+        guard !isAskingForQuotas,
               QuotaPollSchedule.isDue(lastAskedAt: lastQuotaAskAt, at: Date(), after: gap)
         else { return }
         isAskingForQuotas = true
@@ -886,6 +1063,40 @@ final class AppModel {
             accounts[account.provider] = account
         }
         await recordQuotas(report.quotas)
+    }
+
+    /// This task has its own schedule and lifetime so a slow profile cannot hold the default
+    /// poll open, postpone its next ask or delay applying its figures.
+    private func refreshProfileQuotas(store: Store, after gap: TimeInterval) {
+        guard profileQuotaTask == nil,
+              QuotaPollSchedule.isDue(lastAskedAt: lastProfileQuotaAskAt, at: Date(), after: gap)
+        else { return }
+        lastProfileQuotaAskAt = Date()
+        let known = profileUsage
+        profileQuotaTask = Task { [weak self] in
+            defer { self?.profileQuotaTask = nil }
+            guard let profiles = try? await store.agentAccountProfiles(), !Task.isCancelled else { return }
+            let readings = await AgentQuotaSources.report(
+                profiles: profiles, known: known, home: { store.agentAccountHome($0) }
+            )
+            guard !Task.isCancelled,
+                  let current = try? await store.agentAccountProfiles() else { return }
+            guard let self else { return }
+            profileUsage = ProfileUsage.applying(readings, to: current, over: profileUsage)
+        }
+    }
+
+    /// A rename or a removal in Settings reaches the usage menu now rather than at the next poll,
+    /// which only asks once a minute.
+    private func startObservingAccountProfiles() {
+        accountProfilesTask?.cancel()
+        accountProfilesTask = Task { [weak self] in
+            for await _ in NotificationCenter.default.notifications(named: .bloomAgentProfilesChanged) {
+                guard let self, let store,
+                      let profiles = try? await store.agentAccountProfiles() else { continue }
+                profileUsage = ProfileUsage.relabelled(profileUsage, to: profiles)
+            }
+        }
     }
 
     /// The background poll, which is what keeps the menu bar's own severity honest for somebody
@@ -1045,7 +1256,7 @@ final class AppModel {
         await model.refreshChanges(.quiet)
     }
 
-    /// What the file system watcher saw, turned into workspaces the next tick has to ask git about.
+    /// What the file system watcher saw, turned into workspaces whose diff and file tree changed.
     ///
     /// Paths rather than ids come back, because a watcher has no idea what a workspace is. A path
     /// that matches nothing is dropped, which is what happens for the moment between a worktree
@@ -1054,6 +1265,7 @@ final class AppModel {
         let changed = workspaces.filter { paths.contains($0.path) }.map(\.id)
         guard !changed.isEmpty else { return }
         diffInvalidations.record(Set(changed))
+        for id in changed { workspaceModels[id]?.invalidateFileTree() }
     }
 
     /// - Returns: the workspaces this pass actually asked git about.
@@ -1455,6 +1667,7 @@ final class AppModel {
         // today, but a booking outliving the worktree it names is a request that can only ever be
         // refused, and it would be refused at the owner rather than at the agent that made it.
         archiveBookings[id] = nil
+        holdBookings[id] = nil
         storedActivity.removeAll { $0.workspaceID == id }
         // The crew rows go for the same reason the activity rows above do: `ON DELETE CASCADE`
         // has taken this workspace's sessions with it, and rows read before that would keep

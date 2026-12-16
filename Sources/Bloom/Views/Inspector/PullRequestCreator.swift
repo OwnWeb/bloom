@@ -1,18 +1,14 @@
 import SwiftUI
 import BloomCore
 
-/// The strip before there is a pull request: which branch you are on, and the button that asks the
-/// agent to open one.
+/// The strip before there is a pull request: the branch and one button for its next action.
 ///
-/// The button is prominent and it is the only prominent thing in the column, because on a branch
-/// with no pull request it is the whole point of the strip. Its counterpart once there is one is
-/// Merge, in the same place, at the same weight.
+/// The button opens a compact choice beside the strip. Its counterpart once there is a pull
+/// request is Merge, in the same place and at the same weight.
 ///
 /// On a branch with nothing on it there is no button. See `body`.
 ///
-/// Nothing here is gated on the GitHub CLI. Pressing it composes a turn and sends it to this
-/// workspace's own agent, which is already authenticated and already standing in the worktree, so
-/// whether Bloom itself can talk to GitHub has no bearing on it. See `WorkspaceModel`.
+/// The popover offers an agent turn or a direct commit, push and gh create sequence.
 ///
 /// The branch name is the part that gives way. It is given a lower layout priority than the
 /// button so a long branch truncates from the head, which keeps the readable end of it, rather
@@ -26,6 +22,7 @@ import BloomCore
 /// into a row about an ellipsis. Both strips carry the same detail rung underneath, so the two
 /// states of the same band still share one rhythm.
 struct PullRequestCreator: View {
+    var model: WorkspaceModel
     var branch: String
     var baseBranch: String
     var isWorking: Bool
@@ -35,6 +32,7 @@ struct PullRequestCreator: View {
     /// workspace with no worktree on this Mac, which is also one that is never in the dark.
     var worktree: String
     var github: GitHubAvailability.State
+    var forge: Forge = .gitHub
     /// Whether this branch has anything on it at all. A worktree identical to its base has nothing
     /// to open a pull request for, and Bloom knows that for free, so it says so here rather than
     /// spending a whole agent turn on the agent finding out.
@@ -48,7 +46,10 @@ struct PullRequestCreator: View {
     /// has just been cut from a landed pull request and an empty branch nobody has done anything
     /// on, which read identically until `ContinuedBranch` gave the first of them a sentence.
     var continued: ContinuedBranch?
-    var action: () -> Void
+    var action: (PullRequestCreationRoute) -> Void
+
+    @State private var isShowingBranchActions = false
+    @State private var isChoosingTarget = false
 
     var body: some View {
         HStack(spacing: InspectorLayout.gap) {
@@ -59,8 +60,8 @@ struct PullRequestCreator: View {
                 .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: Metrics.spacingHair) {
-                // Keep the readable end of a long branch. The band's custom hover card shows
-                // the full name, so a system tooltip here would duplicate it.
+                // Keep the readable end of a long branch. The context menu below makes the full
+                // name copyable without a hover card covering the band.
                 Text(branch)
                     .font(Typo.title)
                     .foregroundStyle(Palette.textPrimary)
@@ -69,11 +70,15 @@ struct PullRequestCreator: View {
                     .accessibilityLabel("Branch \(branch)")
 
                 if github.isUsable {
-                    Text(subtitle)
-                        .font(Typo.caption)
-                        .foregroundStyle(Palette.textSecondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                    if let subtitle {
+                        Text(subtitle)
+                            .font(Typo.caption)
+                            .foregroundStyle(Palette.textSecondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    } else {
+                        targetLine
+                    }
                 } else {
                     // The one place the strip admits it cannot see GitHub, and the natural place
                     // to hang the fix off. Quiet, because the button beside it works regardless.
@@ -98,6 +103,13 @@ struct PullRequestCreator: View {
                 }
             }
             .layoutPriority(-1)
+            // On the column rather than on the target, so the context menu can open it in the
+            // states where the line under the branch does not name one.
+            .popover(isPresented: $isChoosingTarget, arrowEdge: .bottom) {
+                TargetBranchPanel(worktree: worktree, branch: branch, baseBranch: baseBranch) {
+                    changeBaseBranch(to: $0)
+                }
+            }
 
             Spacer(minLength: Metrics.spacingSmall)
 
@@ -124,7 +136,7 @@ struct PullRequestCreator: View {
                 // first candidate, and "Create pull request" therefore kept its title at every
                 // pane width and the icon-only form was unreachable. See
                 // `PullRequestSummary.continueButton`.
-                createButton.labelStyle(.titleOnly).fixedSize()
+                branchActionsButton.fixedSize()
             }
         }
         // Reading the name is half of what a truncated branch name is wanted for. The other half
@@ -137,6 +149,9 @@ struct PullRequestCreator: View {
         // and share items on the strip for the same reason.
         .contextMenu {
             Button("Copy Branch Name") { Clipboard.copy(branch) }
+            // Also here for the lines that do not name the target: a branch continued after a
+            // merge, a held back band, and one GitHub cannot be asked about.
+            Button("Change Target Branch…") { isChoosingTarget = true }
         }
         // Optimistic while the probe runs, and silent about the answer either way. Learning that
         // gh is signed out is worth one quiet line here; it is never worth a dialog nobody asked
@@ -144,38 +159,66 @@ struct PullRequestCreator: View {
         .task { await GitHubAvailability.shared.check() }
     }
 
-    /// What the branch is for, in the one line under it: where it is headed, or why the button is
-    /// not going to do anything yet.
-    private var subtitle: String {
+    /// Why the button is not going to do anything yet, in the one line under the branch, or nil
+    /// when that line says where the branch is headed.
+    private var subtitle: String? {
         // The held back band says so on the line it already has, for the reason
         // `PullRequestSummary.detailLine` gives: a disabled button that explains itself only on
         // hover is a button most people never get an explanation from.
         if let note = branchActions.note { return note }
         if !hasChanges, !hasReadChanges { return "Comparing with \(baseBranch)…" }
-        guard hasChanges else { return ContinuedBranch.line(on: branch, continued: continued) }
-        return "No pull request yet. Target \(baseBranch)."
+        // A branch continued after a merge already names the base it was cut from.
+        if !hasChanges, continued?.branch == branch {
+            return ContinuedBranch.line(on: branch, continued: continued)
+        }
+        return nil
     }
 
-    /// Explicit so the button reads from the shared semantic token. See
-    /// `PullRequestSummary.mergeButton` for the one case where a state colour replaces it.
-    private var createButton: some View {
-        Button("Create pull request", systemImage: "arrow.triangle.pull", action: action)
+    /// The target can be changed, for a branch rebased onto another one since the workspace was
+    /// cut. Only here, before a pull request: once one exists its target is the forge's. Also on
+    /// an empty branch, which is where a base holding the whole branch leaves it.
+    ///
+    /// A plain button rather than `.link`, which centred a long branch onto a second line off the
+    /// sentence's baseline. The chevron says it opens a list, the way the scope menu below does.
+    private var targetLine: some View {
+        Button { isChoosingTarget = true } label: {
+            HStack(alignment: .firstTextBaseline, spacing: Metrics.spacingSmall) {
+                // No "No pull request yet": the Create button beside it says so.
+                Text(hasChanges ? "Merges into" : "Nothing has changed since")
+                    .foregroundStyle(Palette.textSecondary)
+                    .layoutPriority(1)
+                Text(baseBranch)
+                    .foregroundStyle(Palette.link)
+                    .truncationMode(.head)
+                Image(systemName: "chevron.down")
+                    .imageScale(.small)
+                    .foregroundStyle(Palette.link)
+            }
+            .font(Typo.caption)
+            .lineLimit(1)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Change the branch this workspace compares with and targets")
+        .accessibilityLabel("Target branch, \(baseBranch)")
+    }
+
+    private func changeBaseBranch(to base: String) {
+        let workspace = model.workspace
+        Task { await model.app.changeBaseBranch(of: workspace, to: base) }
+    }
+
+    /// A single title-bar control. Its popover chooses how to create the PR now.
+    private var branchActionsButton: some View {
+        Button("Create \(forge.shortRequest)") { isShowingBranchActions = true }
             .buttonStyle(.borderedProminent)
             .buttonBorderShape(.roundedRectangle(radius: Metrics.corner))
             .tint(Palette.controlAccent)
             .controlSize(.regular)
             .disabled(!branchActions.isAllowed)
-            .help(helpText)
-    }
-
-    private var helpText: String {
-        // The same sentence `PullRequestSummary` shows on the buttons it draws in this band once
-        // there is a pull request, from the one place it is written: it is a fact about how all
-        // of these buttons work rather than about this one.
-        if let reason = branchActions.reason { return reason }
-        // No path named. There are two, the project's own and Bloom's copy of the default, and
-        // which one is in play is not something a tooltip should be teaching anybody.
-        return "Ask this workspace's agent to push the branch and open a pull request against "
-            + "\(baseBranch), following this project's pull request instructions."
+            .help("Create a \(forge.request) for \(branch)")
+            .popover(isPresented: $isShowingBranchActions, arrowEdge: .top) {
+                BranchActionsPopover(model: model, onCreatePullRequest: action)
+            }
     }
 }

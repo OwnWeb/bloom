@@ -1,13 +1,6 @@
 import SwiftUI
 import Observation
-import Synchronization
 import BloomCore
-
-/// A git failure carried back across a task boundary. `any Error` is not `Sendable`, and the only
-/// part of it the UI shows is the message.
-struct GitFailure: Error, Sendable {
-    var message: String
-}
 
 /// Live state for one workspace: its sessions, its transcript, what git says changed, and the
 /// pull request if there is one. Created lazily by `AppModel.model(for:)` and kept for the
@@ -64,6 +57,8 @@ final class WorkspaceModel {
 
     /// One transcript per session, built on demand.
     private var transcripts: [SessionID: TranscriptModel] = [:]
+
+    @ObservationIgnored var lastTerminalRun: (pane: String, run: TerminalCommandRun)?
 
     // Inspector.
     private var lastChangesScope: DiffScope = .all
@@ -203,6 +198,8 @@ final class WorkspaceModel {
     }
 
     var isLoadingPullRequest = false
+    /// Which forge this workspace's repository answered to on the last refresh.
+    var forge: Forge = .gitHub
     /// Whether any refresh has come back for this workspace this launch, whatever it said.
     ///
     /// Not the same question as `pullRequest != nil`, and that is the whole point: "this branch
@@ -217,6 +214,8 @@ final class WorkspaceModel {
     /// the same repository are two copies of this property and the store is the one answer between
     /// them. See `MergeMethodChoice`, which holds the scope argument and the key.
     private(set) var mergeMethod = MergeMethodChoice.fallback
+    private(set) var mergeExecution = MergeExecutionChoice.fallback
+    @ObservationIgnored private var mergeExecutionSaveTask: Task<Void, Never>?
     /// What the last press on the pull request strip left to say, drawn at the top of the
     /// inspector column.
     ///
@@ -225,7 +224,7 @@ final class WorkspaceModel {
     /// in the title bar now. A title bar accessory is laid out from a frame set by hand, one row
     /// tall, so a notice added under the strip was drawn into a band with no room for it and cut
     /// off mid sentence. See `TitleBarStrip` and `InspectorView`.
-    var pullRequestNotice: PullRequestNotice?
+    var pullRequestNotice: PaneNoticeContent?
     /// The branch this workspace was carried on to when its pull request merged, while the strip
     /// is still drawing that branch and nothing has been committed to it.
     ///
@@ -370,7 +369,7 @@ final class WorkspaceModel {
     private var arrivalTask: Task<Void, Never>?
 
     private var changesTask: Task<Result<ChangesAnswer, GitFailure>, Never>?
-    private var pullRequestTask: Task<PullRequestRead, Never>?
+    private var pullRequestTask: Task<GitHubBridge.ObservedRead, Never>?
     /// One repository settings read at a time. A request that arrives during a read is remembered,
     /// so the burst ends with one fresh read rather than silently keeping the older answer.
     @ObservationIgnored private var settingsRefresh = RefreshDemand()
@@ -386,6 +385,9 @@ final class WorkspaceModel {
     @ObservationIgnored private var setupRunTask: Task<Bool, Never>?
     /// Set by `stopSetup`, so a run the reader stopped is not announced as a failed setup.
     @ObservationIgnored private var setupWasStopped = false
+    /// The router's answer for the first chat, in memory only, so nil for any workspace this launch
+    /// did not create with the router on. See `OpeningRoute`.
+    var openingRoute: OpeningRoute?
 
     init(workspace: Workspace, app: AppModel) {
         self.workspace = workspace
@@ -471,7 +473,9 @@ final class WorkspaceModel {
         )
         SwitchTrace.mark("sessions.assigned", workspace: workspace.id)
         if activeSessionID == nil || !sessions.contains(where: { $0.id == activeSessionID }) {
-            activeSessionID = sessions.first { $0.sideConversationParentID == nil }?.id
+            let remembered = WorkspaceTabsStore.shared.rememberedChat(in: workspace.id)
+                .flatMap { chat in sessions.first { $0.id == chat } }
+            activeSessionID = (remembered ?? sessions.first { $0.sideConversationParentID == nil })?.id
         } else {
             // The setter above prepares the transcript for us. This is the other branch, where the
             // active session has not moved and the transcript may still be the one this launch has
@@ -505,7 +509,9 @@ final class WorkspaceModel {
         if let controls {
             openingControls = controls
         } else {
-            guard let resolved = try? await app.resolvedControls(for: repo) else { return nil }
+            guard let resolved = try? await app.resolvedControls(for: repo, beside: activeSession) else {
+                return nil
+            }
             openingControls = resolved
         }
         guard !app.isArchiving(workspace.id) else { return nil }
@@ -517,7 +523,8 @@ final class WorkspaceModel {
         session.model = openingControls.model
         session.effort = openingControls.effort
         session.agentKind = openingControls.agentKind
-        session.permissionMode = openingControls.permissionMode
+        // A project checkout does not start a chat on Bypass. See `WorkspaceKind.startingPermission`.
+        session.permissionMode = workspace.kind.startingPermission(openingControls.permissionMode)
         session.interactionMode = openingControls.interactionMode
         guard let stored = try? await store.upsert(session) else { return nil }
         await openingControls.store(sessionID: stored.id, in: store)
@@ -534,29 +541,59 @@ final class WorkspaceModel {
     func createChat(
         title: String?,
         controls suppliedControls: ComposerControls?,
-        usesCLI suppliedCLIChoice: Bool?
+        usesCLI suppliedCLIChoice: Bool?,
+        message: String? = nil,
+        messageSender: String? = nil,
+        allowsCLIMessage: Bool = false
     ) async -> PaneContent? {
         guard let store, let repo = app.repo(for: workspace) else { return nil }
-        let defaults = await AppDefaults.loadForNewSessions(from: store)
+        let defaults = await AppDefaults.loadForNewSessions(
+            from: store, models: ComposerModelCatalog.shared.models,
+            workspace: activeSession.flatMap(LastModelChoice.init)
+        )
+        let loadedSettings = SettingsLoader.load(repo: workspace.path)
+        let repoSettings = (try? await store.applyingProjectAgentDefaults(
+            to: loadedSettings, for: repo.id
+        )) ?? loadedSettings
         let controls = suppliedControls ?? ComposerControls(
                 defaults: ComposerDefaults.resolve(
-                    repo: SettingsLoader.load(repo: workspace.path), app: defaults,
+                    repo: repoSettings, app: defaults,
                     models: ComposerModelCatalog.shared.models
                 ),
                 isFastMode: defaults.fastMode, outputStyle: defaults.outputStyle,
                 codexContextWindow: defaults.codexContextWindow
             )
         guard let session = await createSession(title: title, controls: controls) else { return nil }
-        let usesCLI = suppliedCLIChoice ?? defaults.terminalChat
-        guard WorkspaceStartMode.chat(usesCLI: usesCLI, agent: controls.agentKind).cliAgentKind != nil
-        else { return .chat(session.id) }
+        // Only workspace_start may supply a CLI opening task. chat_create messages keep their
+        // existing queue and sender rules, even when the app prefers terminal chats.
+        let usesCLI = (message == nil || allowsCLIMessage) && (suppliedCLIChoice ?? defaults.terminalChat)
+        guard WorkspaceStartMode.chat(usesCLI: usesCLI, agent: controls.agentKind).cliAgentKind != nil else {
+            await send(message, from: messageSender, toNew: session)
+            return .chat(session.id)
+        }
         CenterTabStore.shared.add(
             kind: .terminal, workspaceID: workspace.id,
             title: title ?? session.agentKind.label, agentSessionID: session.id
         )
         pendingCLILaunches.insert(session.id)
-        await launchCLI(session, prompt: "", repo: repo)
+        await launchCLI(session, prompt: message ?? "", repo: repo)
         return .chat(session.id)
+    }
+
+    /// Through the queue, as `enqueueOpening` does, so nothing typed meanwhile gets in front. An
+    /// agent's message is headed with its chat, and sent unwrapped so a slash command runs.
+    private func send(_ message: String?, from sender: String?, toNew session: Session) async {
+        guard let message, let store else { return }
+        let delivery = sender.map {
+            Delivery(
+                targetSessionID: session.id, sourceWorkspaceID: workspace.id, kind: .message,
+                crew: CrewMessage.opening(from: $0, text: message)
+            )
+        } ?? Delivery(targetSessionID: session.id, body: message)
+        _ = try? await store.enqueueDelivery(delivery)
+        let transcript = transcript(for: session)
+        await transcript.refreshQueue()
+        await transcript.drain()
     }
 
     /// Retires the old runner only after its replacement has been saved successfully.
@@ -565,6 +602,7 @@ final class WorkspaceModel {
         do {
             let next = try await store.replaceWorkspaceConversation(id: previous.id, controls: controls)
             transcripts.removeValue(forKey: previous.id)?.teardown()
+            app.saveLimitResume(nil, for: previous.id)
             app.bridge?.retire(sessionID: previous.id)
             WorkspaceTabsStore.shared.replaceConversation(previous.id, with: next.id, in: self)
             if let index = sessions.firstIndex(where: { $0.id == previous.id }) { sessions[index] = next }
@@ -624,6 +662,7 @@ final class WorkspaceModel {
         do {
             let next = try await store.replaceWorkspaceConversation(id: session.id, controls: controls)
             transcripts.removeValue(forKey: session.id)?.teardown()
+            app.saveLimitResume(nil, for: session.id)
             app.bridge?.retire(sessionID: session.id)
             await reloadSessions()
             activeSessionID = next.id
@@ -642,6 +681,7 @@ final class WorkspaceModel {
             app.notice = BloomNotice(message: "Could not close the conversation: \(error.readableMessage)")
             return
         }
+        app.saveLimitResume(nil, for: session.id)
         let tabs = WorkspaceTabsStore.shared
         tabs.prepareToClose(.chat(session.id), in: self)
         tabs.forget(.chat(session.id), workspaceID: workspace.id)
@@ -1238,6 +1278,8 @@ final class WorkspaceModel {
     func stopEverything() {
         for state in sideConversations.values { state.task?.cancel() }
         for transcript in transcripts.values { transcript.terminateNow() }
+        // A router still thinking for a workspace on its way out is a process thinking for nobody.
+        openingRoute?.cancel()
         setupTask?.cancel()
         setupTask = nil
         arrivalTask?.cancel()
@@ -1259,6 +1301,11 @@ final class WorkspaceModel {
         isRunningSetup = false
     }
 
+    /// Put on hold: every chat's idle agent process is let go. See `TranscriptModel.releaseIdleProvider`.
+    func releaseIdleAgents() async {
+        for transcript in transcripts.values { await transcript.releaseIdleProvider() }
+    }
+
     /// The workspace itself is going away, so the runners go too. `stopEverything` signals the
     /// agents, and a transcript left holding a live runner would keep its pump for the rest of the
     /// launch.
@@ -1273,6 +1320,7 @@ final class WorkspaceModel {
     /// than only asking them to leave.
     func shutdown() async {
         for state in sideConversations.values { state.task?.cancel() }
+        openingRoute?.cancel()
         setupTask?.cancel()
         setupTask = nil
         // Nilled like the three above: a cancelled refresh returns through its
@@ -1301,16 +1349,26 @@ final class WorkspaceModel {
     /// route from anything typed while the script was going, and the two raced: the owner opened a
     /// workspace with "list the technologies used", typed "test" a moment later, and got "test"
     /// answered first. See `Delivery` and `TranscriptModel.submit`.
-    func startSetupThenSend(prompt: String?, repo: Repo) async {
+    func startSetupThenSend(prompt: String?, repo: Repo, route: OpeningRoute? = nil) async {
         let cliSession = activeSession.flatMap { session in
             CenterTabStore.shared.terminal(for: session.id, in: workspace.id).map { _ in session }
+        }
+        // Joined before the opening message is queued, so the pending bubble shows the router's caption
+        // from its first frame. A terminal chat has its own picker, so the router never applies there.
+        if let route {
+            if cliSession == nil, let session = activeSession {
+                openingRoute = route
+                route.settle(into: transcript(for: session), in: self)
+            } else {
+                route.cancel()
+            }
         }
         if let cliSession { pendingCLIPrompts[cliSession.id] = prompt }
         let cliDelivery: Delivery?
         if let cliSession, let prompt, !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             cliDelivery = try? await store?.enqueueDelivery(Delivery(targetSessionID: cliSession.id, body: prompt))
             if let terminal = CenterTabStore.shared.terminal(for: cliSession.id, in: workspace.id),
-               let command = prepareCLICommand(for: cliSession, prompt: prompt) {
+               let command = await prepareCLICommand(for: cliSession, prompt: prompt) {
                 try? await store?.setSetting(TerminalCommandMemory.key(paneID: terminal.id), command)
             }
         } else {
@@ -1432,6 +1490,10 @@ final class WorkspaceModel {
             await launchCLI(cliSession, prompt: cliPrompt ?? "", repo: repo)
             return
         }
+        // Awaited before `activeSession` is read: a session read first is the pre-route row, which
+        // `transcript(for:)` wrote back over the routed one, running the turn on the window's model.
+        await openingRoute?.settled()
+        guard !Task.isCancelled else { return }
         guard let session = activeSession,
               CenterTabStore.shared.terminal(for: session.id, in: workspace.id) == nil else { return }
         // The worktree is built, so whatever was asked for while it was being built may go, oldest
@@ -1445,23 +1507,26 @@ final class WorkspaceModel {
         guard !Task.isCancelled,
               let terminal = CenterTabStore.shared.terminal(for: cliSession.id, in: workspace.id),
               sessions.contains(where: { $0.id == cliSession.id }),
-              let command = prepareCLICommand(for: cliSession, prompt: prompt) else { return }
+              let command = await prepareCLICommand(for: cliSession, prompt: prompt) else { return }
         try? FileManager.default.removeItem(at: AgentKind.interactiveStatusURL(sessionID: cliSession.id))
         let terminals = TerminalSessionStore.shared
         terminals.useStore(store)
         terminals.run(command, inPaneID: terminal.id)
         _ = terminals.terminal(
             for: TerminalTab(id: TerminalTabID(terminal.id), workspaceID: workspace.id, title: terminal.title),
-            workspace: workspace, repo: repo, port: port, directory: terminal.directory
+            owner: .workspace(workspace, repo, port: port), directory: terminal.directory
         )
         pendingCLILaunches.remove(cliSession.id)
         pendingCLIPrompts[cliSession.id] = nil
     }
 
-    private func prepareCLICommand(for session: Session, prompt: String) -> String? {
+    private func prepareCLICommand(for session: Session, prompt: String) async -> String? {
+        guard let store else { return nil }
         do {
-            return try TerminalSessionStore.shared.prepareCLICommand(
-                for: session, workspace: workspace, prompt: prompt
+            let profile = try await store.accountForLaunch(session: session)
+            return try await TerminalSessionStore.shared.prepareCLICommand(
+                for: session, workspace: workspace, prompt: prompt,
+                accountHome: profile.map(store.agentAccountHome), store: store
             )
         } catch {
             app.alert = BloomAlert(title: "Could not launch the agent", message: error.readableMessage)
@@ -1565,7 +1630,7 @@ final class WorkspaceModel {
         // lines. Hopping to the main actor once per line, each time appending to a string that
         // keeps growing, is quadratic work on the main queue and it beachballs the whole window.
         // Lines are collected off-actor and flushed a few times a second.
-        let buffer = LineBuffer()
+        let buffer = SetupOutputBuffer()
         let flusher = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(120))
@@ -1616,7 +1681,8 @@ final class WorkspaceModel {
         SetupRunOffer.offer(
             hasSetupScript: repo != nil && (settings.setupScript != nil || Git.hasSubmodules(in: workspace.path)),
             hasRunSetup: hasRunSetup,
-            isRunning: isRunningSetup
+            isRunning: isRunningSetup,
+            allowsSetup: workspace.kind.allowsSetup
         )
     }
 
@@ -1739,7 +1805,7 @@ final class WorkspaceModel {
 
         changesTask?.cancel()
         let path = workspace.path
-        let base = workspace.baseBranch
+        let base = workspace.reviewBase
         // Read here rather than inside the task: the failure below names the workspace, because
         // its worktree path is a directory inside Bloom's workspaces root that the reader neither
         // chose nor can act on.
@@ -2178,7 +2244,7 @@ final class WorkspaceModel {
 
     // MARK: - The worktree listing
 
-    /// Every directory's children, for the All files tab, built once per workspace per launch.
+    /// Every directory's children, for the All files tab, cached until the worktree changes.
     ///
     /// It lives here rather than in the view for two reasons, and the second one is a bug rather
     /// than a cost. The cost: `git ls-files` on a large worktree is a subprocess and tens of
@@ -2190,15 +2256,34 @@ final class WorkspaceModel {
     /// Whether the listing has been read at all, so the tab can tell "nothing tracked" apart from
     /// "nobody has looked yet".
     private(set) var hasReadFileTree = false
+    private(set) var fileTreeRevision = 0
+    private var fileTreeLoadedRevision = -1
     private var fileTreeTask: Task<Void, Never>?
 
-    /// - Parameter force: read it again even though it has been read. For a refresh the user asked
-    ///   for; an arrival never forces, which is the whole point.
+    func invalidateFileTree(keepListing: Bool = true) {
+        guard hasReadFileTree || fileTreeTask != nil else { return }
+        if !keepListing {
+            fileTree = [:]
+            hasReadFileTree = false
+        }
+        fileTreeRevision += 1
+    }
+
+    /// - Parameter force: read it again even though the current revision has been read, for a
+    ///   refresh the user asked for. File system changes advance the revision instead.
     func refreshFileTree(force: Bool = false) async {
-        if hasReadFileTree, !force { return }
-        if let fileTreeTask, !force { return await fileTreeTask.value }
+        guard !Task.isCancelled else { return }
+        if hasReadFileTree, fileTreeLoadedRevision == fileTreeRevision, !force { return }
+        if let fileTreeTask, !force {
+            await fileTreeTask.value
+            if !Task.isCancelled, fileTreeLoadedRevision != fileTreeRevision {
+                await refreshFileTree()
+            }
+            return
+        }
 
         fileTreeTask?.cancel()
+        let revision = fileTreeRevision
         let worktree = workspace.path
         let task = Task { [weak self] in
             let index = await Task.detached(priority: .userInitiated) {
@@ -2212,15 +2297,31 @@ final class WorkspaceModel {
                 let deleted = try? await Shell.run(
                     "git", ["ls-files", "--deleted"], cwd: worktree, timeout: .seconds(30)
                 )
+                // All files includes ignored build output and local configuration as well as
+                // tracked and ordinary untracked files. Git still omits its own internal .git
+                // directory, which is not a worktree file.
+                let ignored = try? await Shell.run(
+                    "git", ["ls-files", "--others", "--ignored", "--exclude-standard"],
+                    cwd: worktree, timeout: .seconds(30)
+                )
+                let directories = FileTreeDirectoryListing.paths(in: worktree)
                 // Indexed off the main thread as well as read there. Forty thousand paths turned
                 // into a dictionary is not a subprocess, but it is not free either, and the main
                 // thread is what the switch is waiting on.
                 let missing = Set(deleted?.lines ?? [])
-                return FileTreeNode.index((result?.lines ?? []).filter { !missing.contains($0) })
+                return FileTreeNode.index(
+                    ((result?.lines ?? []) + (ignored?.lines ?? [])).filter { !missing.contains($0) }
+                        + directories
+                )
             }.value
             guard let self, !Task.isCancelled else { return }
+            guard workspace.path == worktree else {
+                fileTreeTask = nil
+                return
+            }
             if fileTree != index { fileTree = index }
             hasReadFileTree = true
+            fileTreeLoadedRevision = revision
             fileTreeTask = nil
         }
         fileTreeTask = task
@@ -2255,7 +2356,7 @@ final class WorkspaceModel {
 
     func readPatch(for file: ChangedFile) async throws -> String {
         let path = workspace.path
-        let base = workspace.baseBranch
+        let base = workspace.reviewBase
         // The same scope the list was built with, or the pane opens a file the list narrowed and
         // shows it in full.
         let scope = diffScope
@@ -2316,7 +2417,7 @@ final class WorkspaceModel {
     ) -> DiffPresentationCache.Key {
         DiffPresentationCache.Key(
             worktree: workspace.path,
-            base: workspace.baseBranch,
+            base: workspace.reviewBase,
             file: file,
             scope: diffScope,
             ignoresWhitespace: ignoringWhitespace
@@ -2375,15 +2476,42 @@ final class WorkspaceModel {
         await MergeMethodChoice.save(method, repoID: workspace.repoID, to: store)
     }
 
+    func loadMergeExecution() async {
+        await mergeExecutionSaveTask?.value
+        guard let store else { return }
+        mergeExecution = await MergeExecutionChoice.load(repoID: workspace.repoID, from: store)
+    }
+
+    func chooseMergeExecution(_ choice: MergeExecution) {
+        mergeExecution = choice
+        guard let store else { return }
+        let previous = mergeExecutionSaveTask
+        let repoID = workspace.repoID
+        mergeExecutionSaveTask = Task {
+            await previous?.value
+            await MergeExecutionChoice.save(choice, repoID: repoID, to: store)
+        }
+    }
+
     /// - Parameter maxAge: how old a cached answer may be. Zero always asks GitHub.
+    func cancelPullRequestRefresh() {
+        pullRequestTask?.cancel()
+        pullRequestTask = nil
+        isLoadingPullRequest = false
+        hasReadPullRequest = false
+    }
+
     func refreshPullRequest(maxAge: Duration = .zero) async {
+        guard !WorkspacePullRequests.shared.isSuspended(workspace.id) else { return }
         pullRequestTask?.cancel()
         let asked = workspace
+        let requestStore = store
 
         let task = Task.detached(priority: .utility) {
-            await GitHubBridge.readPullRequest(for: asked, maxAge: maxAge)
+            await GitHubBridge.observePullRequest(for: asked, maxAge: maxAge, store: requestStore)
         }
         pullRequestTask = task
+        defer { if pullRequestTask == task { pullRequestTask = nil } }
         // Only before there has been any answer at all, for the same reason the changed file list
         // only spins when it has nothing: a refresh of something already on screen leaves it
         // alone. The rule and what it cost to get wrong are `PullRequestProgress`.
@@ -2392,29 +2520,32 @@ final class WorkspaceModel {
         ) {
             isLoadingPullRequest = true
         }
+        // Before the read is awaited, so the supersession guard below still has nothing after it.
+        forge = await ForgeResolver.forge(for: asked.path)
 
-        let read = await task.value
+        let observed = await task.value
 
         guard pullRequestTask == task, !task.isCancelled else { return }
-        pullRequestTask = nil
+        let accepted = await observed.accept(in: store)
+        guard pullRequestTask == task, !task.isCancelled else { return }
+        let read = observed.read
+        isLoadingPullRequest = false
+        guard accepted else { return }
         // Before the write below, and set whatever came back: a nil from gh is still this
         // workspace having been looked at, and the next refresh has an answer on screen to leave
         // alone. Only a superseded or cancelled refresh, which returns above, says nothing.
         hasReadPullRequest = true
         // Failed refreshes retain the last good content. An explicit no-PR answer can now
         // clear it, because the read result distinguishes absence from an unavailable service.
-        WorkspacePullRequests.shared.record(read, for: workspace.id)
-        guard case .current(let current) = read else {
-            isLoadingPullRequest = false
-            return
-        }
-        let fresh = current
-        // The number, written where a deleted branch cannot take it. This is the path the band
-        // polls on, so it is the one that fills the column in for a workspace whose pull request
-        // an agent opened rather than the create sheet. See `Workspace.pullRequestNumber`.
-        await PullRequestNumber.record(fresh, for: asked, in: store)
-        isLoadingPullRequest = false
+        if let currentForge = observed.forge { forge = currentForge }
+        WorkspacePullRequests.shared.record(read, for: workspace.id, forge: observed.forge)
         SwitchTrace.mark("pullRequest.loaded", workspace: workspace.id)
+        // After the band has its answer: following a moved target can mean a fetch.
+        if case .current(let fresh) = read {
+            await app.adoptPullRequestBase(fresh, for: asked) {
+                self.pullRequestTask == task && !task.isCancelled
+            }
+        }
     }
 
     /// Asks the workspace's agent to open the pull request, instead of running `gh` from here.
@@ -2437,7 +2568,8 @@ final class WorkspaceModel {
     ///
     /// Returns nil on success, or the sentence to put in front of the user.
     func requestPullRequest(overrides: PromptOverrides = PromptOverrides()) async -> String? {
-        let template = overrides.template(for: .createPullRequest)
+        let forge = await ForgeResolver.forge(for: workspace.path)
+        let template = overrides.template(for: .createPullRequest, forge: forge)
         let wanted = Set(PromptTemplate.variableNames(in: template))
 
         // Only what this template actually asks for. The built-in one names the target branch and
@@ -2466,8 +2598,18 @@ final class WorkspaceModel {
         // pressed a button in the inspector should be looking at the answer to it.
         activeSessionID = session.id
         isExpectingPullRequest = true
-        await transcript(for: session).submit(await pullRequestTurn(text: render.text))
+        await transcript(for: session).submit(await pullRequestTurn(text: render.text, forge: forge))
         return nil
+    }
+
+    func createPullRequestDirectly() async throws -> PullRequest {
+        guard !isRunning else {
+            throw GitHubError("Wait for the agent to finish before committing directly.")
+        }
+        let created = try await GitHubBridge.createPullRequestDirectly(for: workspace)
+        await refreshChanges()
+        await refreshPullRequest()
+        return created
     }
 
     /// Asks this workspace's agent to commit what is outstanding and push the branch.
@@ -2483,7 +2625,7 @@ final class WorkspaceModel {
     ///
     /// Returns nil on success, or the sentence to put in front of the user.
     func requestPush(overrides: PromptOverrides = PromptOverrides()) async -> String? {
-        let template = overrides.template(for: .pushLocalWork)
+        let template = overrides.template(for: .pushLocalWork, forge: await ForgeResolver.forge(for: workspace.path))
         let wanted = Set(PromptTemplate.variableNames(in: template))
 
         if wanted.contains(PromptRegistry.PushLocalWork.changes) {
@@ -2534,8 +2676,11 @@ final class WorkspaceModel {
     func requestMerge(
         _ pullRequest: PullRequest,
         method: GitHub.MergeMethod,
+        squashMessage: SquashCommitMessage? = nil,
         overrides: PromptOverrides = PromptOverrides()
     ) async -> String? {
+        do { try await GitHubBridge.validateForge(pullRequest, worktree: workspace.path) } catch { return error.readableMessage }
+        if let problem = pullRequest.mergeMethodProblem(method) { return problem }
         guard let session = await sessionForPullRequest(titledIfNew: "Merge") else {
             return "Could not open a session in \(workspace.name) to send the request to."
         }
@@ -2546,14 +2691,35 @@ final class WorkspaceModel {
             title: pullRequest.title,
             branch: pullRequest.branch,
             baseBranch: workspace.baseBranch,
-            method: method
+            method: method,
+            forge: pullRequest.forge
         )
-        let render = context.render(template: overrides.template(for: .mergePullRequest))
+        let render = context.render(template: overrides.template(for: .mergePullRequest, forge: pullRequest.forge))
 
-        let text = await turn(render.text, for: .merge)
+        let asked = squashMessage?.instruction(proposed: .proposed(for: pullRequest), forge: pullRequest.forge)
+        let location: String?
+        do {
+            location = pullRequest.forge == .gitLab
+                ? try await GitLab.mergeContext(pullRequest, method: method, worktree: workspace.path) : nil
+        } catch { return error.readableMessage }
+        let text = await turn(
+            [render.text, location, asked].compactMap { $0 }.joined(separator: "\n\n"), for: .merge, forge: pullRequest.forge
+        )
+        do { try await GitHubBridge.validateForge(pullRequest, worktree: workspace.path) } catch { return error.readableMessage }
         activeSessionID = session.id
         await transcript(for: session).submit(text)
         return nil
+    }
+
+    func mergePullRequestDirectly(
+        _ pullRequest: PullRequest, method: GitHub.MergeMethod, squashMessage: SquashCommitMessage? = nil
+    ) async throws -> DirectMergeOutcome {
+        let outcome = try await GitHubBridge.mergePullRequest(
+            pullRequest, base: workspace.baseBranch, method: method,
+            squashMessage: squashMessage, worktree: workspace.path
+        )
+        await refreshPullRequest()
+        return outcome
     }
 
     /// One of Bloom's own turns about landing a branch, with Bloom's rules under it and the
@@ -2567,7 +2733,9 @@ final class WorkspaceModel {
     /// refreshed when the workspace is selected, and the sequence that has to work is typing an
     /// instruction in the project settings window and pressing Merge in the window behind it
     /// without touching the sidebar in between.
-    private func turn(_ text: String, for subject: ProjectInstructions.Subject) async -> String {
+    private func turn(
+        _ text: String, for subject: ProjectInstructions.Subject, forge: Forge
+    ) async -> String {
         await reloadSettings()
         let stated = ProjectInstructions.stated(subject, in: settings)
         let path = workspace.path
@@ -2576,7 +2744,7 @@ final class WorkspaceModel {
         let extra = await Task.detached(priority: .userInitiated) {
             ProjectInstructions.resolve(subject, in: path, stated: stated)
         }.value
-        return ProjectInstructions.turn(text, for: subject, adding: extra)
+        return ProjectInstructions.turn(text, for: subject, adding: extra, forge: forge)
     }
 
     /// Asks the workspace's agent to bring the base branch in and resolve the conflicts.
@@ -2613,15 +2781,34 @@ final class WorkspaceModel {
             branch: workspace.branch,
             baseBranch: workspace.baseBranch
         )
-        let render = context.render(template: overrides.template(for: .fixConflicts))
+        let forge = pullRequest.forge
+        let render = context.render(template: overrides.template(for: .fixConflicts, forge: forge))
 
         let path = workspace.path
         let rendered = render.text
+        let contents = forge == .gitLab ? GitLabInstructions.conflictMarkdown : ConflictInstructions.defaultMarkdown
         // Off the main actor: it writes a file into the worktree, and this runs on a button press.
         let asked = await Task.detached(priority: .userInitiated) {
-            ConflictInstructions.asking(rendered, in: path)
+            ConflictInstructions.asking(rendered, in: path, contents: contents)
         }.value
-        let text = await turn(asked, for: .fixConflicts)
+        let text = await turn(asked, for: .fixConflicts, forge: forge)
+        do { try await GitHubBridge.validateForge(pullRequest, worktree: workspace.path) } catch { return error.readableMessage }
+        activeSessionID = session.id
+        await transcript(for: session).submit(text)
+        return nil
+    }
+
+    /// Asks the agent to have GitLab rebase the merge request onto its target, and nothing more.
+    func requestRebase(_ pullRequest: PullRequest) async -> String? {
+        let text: String
+        do {
+            try await GitHubBridge.validateForge(pullRequest, worktree: workspace.path)
+            text = try await GitLab.rebasePrompt(pullRequest, worktree: workspace.path)
+        } catch { return error.readableMessage }
+        guard let session = await sessionForPullRequest(titledIfNew: "Rebase") else {
+            return "Could not open a session in \(workspace.name) to send the request to."
+        }
+        do { try await GitHubBridge.validateForge(pullRequest, worktree: workspace.path) } catch { return error.readableMessage }
         activeSessionID = session.id
         await transcript(for: session).submit(text)
         return nil
@@ -2636,11 +2823,16 @@ final class WorkspaceModel {
     ///
     /// When the file cannot be written, the instructions go into the message itself. A read-only
     /// checkout is a reason to say it differently, not a reason for the button to stop working.
-    private func pullRequestTurn(text: String) async -> String {
-        if let path = await PullRequestInstructions.ensure(in: workspace.path) {
+    private func pullRequestTurn(text: String, forge: Forge) async -> String {
+        let (contents, scratch) = forge == .gitLab
+            ? (GitLabInstructions.mergeRequestMarkdown, GitLabInstructions.mergeRequestScratchPath)
+            : (PullRequestInstructions.defaultMarkdown, PullRequestInstructions.scratchPath)
+        // Keep generated instructions out of the owner's project checkout.
+        if workspace.kind.hasPullRequests,
+           let path = await PullRequestInstructions.ensure(in: workspace.path, contents: contents, scratch: scratch) {
             return PullRequestInstructions.asking(text, toFollow: path)
         }
-        return text + "\n\n" + PullRequestInstructions.defaultMarkdown
+        return text + "\n\n" + contents
     }
 
     /// A workspace whose agent was never started still has a button to press. Rather than doing
@@ -2762,41 +2954,4 @@ final class WorkspaceModel {
         isExpectingPullRequest = false
         await refreshPullRequest()
     }
-}
-
-/// A thread-safe hand-off for streamed output.
-///
-/// The producer is a subprocess reader on some background thread and the consumer is the main
-/// actor. Batching between them is what keeps a chatty script from swamping the UI.
-///
-/// A `Mutex` rather than a lock next to an unprotected array: the buffer is then unreachable
-/// except through the lock, so the type is `Sendable` on the compiler's terms rather than on a
-/// promise, and `drain` cannot accidentally read outside it.
-final class LineBuffer: Sendable {
-    private let pending = Mutex<[String]>([])
-
-    func append(_ line: String) {
-        pending.withLock { $0.append(line) }
-    }
-
-    func drain() -> [String] {
-        pending.withLock { lines in
-            defer { lines.removeAll(keepingCapacity: true) }
-            return lines
-        }
-    }
-}
-
-/// A review comment mid-composition: where it will attach and the evidence captured when its
-/// editor opened. See `WorkspaceModel.reviewDrafts` for why it outlives the diff view that is
-/// editing it, and `ReviewTextHost` for why the text it is being given is not in here.
-struct ReviewDraft: Hashable {
-    /// Every line the note will cover, which is one line for a `+` pressed and several for a
-    /// drag down the gutter.
-    var selection: ReviewSelection
-    var anchor: ReviewCommentAnchor
-
-    /// Where the note anchors, which is also the row the editor opens under when the selection is
-    /// a single line.
-    var spot: ReviewSpot { selection.anchor }
 }

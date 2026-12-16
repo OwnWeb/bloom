@@ -2,10 +2,17 @@ import Foundation
 
 /// The boundaries and duration of each agent turn.
 ///
-/// `TranscriptFold` owns the activity groups within a turn. This scan only finds where a completed
-/// turn ends, so its duration can be shown after the agent's text and its action groups can be
-/// opened together. It keeps completed turns when new rows arrive and rescans only the live tail.
+/// `TranscriptFold` owns the activity groups within a turn. This scan finds the turn's boundaries
+/// and duration so the work before its final answer can sit under one disclosure after the prompt.
+/// It keeps completed turns when new rows arrive and rescans only the live tail.
 public enum TranscriptTurnFold {
+    /// Whether a pass takes freshly scanned turns over those held from the pass before. Held turns
+    /// lag a pass so a result and its disclosure are two edits; held from an empty conversation,
+    /// they only turned the first rows' disclosures into a scattered edit that reloaded every cell.
+    public static func takesFreshTurns(held: Folds, heldFor heldSession: SessionID?, showing session: SessionID) -> Bool {
+        heldSession != session || held.scannedRows == 0
+    }
+
     public struct Fact: Equatable, Sendable {
         public var seq: Int
         public var kind: MessageKind
@@ -85,36 +92,88 @@ public enum TranscriptTurnFold {
         }
     }
 
-    /// The action groups available to a completed turn's disclosure in the drawn window.
-    public struct Disclosures: Sendable {
-        public var hiddenByWork: [Int: Set<Int>]
-        public var turnByWork: [Int: Int]
-        public var expandableTurns: Set<Int>
+    /// The rows before a completed turn's final answer. The answer and anything after it stay
+    /// visible, so the disclosure can sit after the prompt with the work underneath it.
+    public struct Visibility: Sendable {
+        public var seq: Int
+        public var keepsVisible: Bool
+
+        public init(seq: Int, keepsVisible: Bool = false) {
+            self.seq = seq
+            self.keepsVisible = keepsVisible
+        }
     }
 
-    public static func disclosures(
-        work: TranscriptFold.Folds,
-        turns: Folds,
+    /// The rows before a completed turn's final answer, as the range they span, or nil when the
+    /// turn folds nothing. The answer and anything after it stay visible, and so does every row
+    /// in the range that `keepsVisible` says to keep.
+    public static func foldedWork<Rows: RandomAccessCollection>(
+        turn: Turn,
+        answerIndex: Int?,
+        in rows: Rows,
         revealed: Set<Int>,
         drawn: Range<Int>
-    ) -> Disclosures {
+    ) -> Range<Int>? where Rows.Element == Visibility, Rows.Index == Int {
+        guard turn.isComplete,
+              let answerIndex,
+              turn.span.lowerBound < answerIndex,
+              answerIndex < turn.span.upperBound,
+              drawn.lowerBound <= turn.span.lowerBound,
+              turn.span.upperBound <= drawn.upperBound
+        else { return nil }
+
+        let work = turn.span.lowerBound..<answerIndex
+        // A search result or an opened tool row needs its context. Keep the whole turn open until
+        // the reader leaves it rather than hiding the target behind a control above the viewport.
+        // By sequence number, which rises down a session, so no row of the work is read for it.
+        let workSeqs = rows[work.lowerBound].seq..<rows[answerIndex].seq
+        guard !revealed.contains(where: workSeqs.contains),
+              work.contains(where: { !rows[$0].keepsVisible })
+        else { return nil }
+        return work
+    }
+
+    /// The work of every collapsed turn in a pass. A row is looked up here instead of in a set of
+    /// every hidden index, which rebuilt on each pass came to twelve milliseconds of every row an
+    /// agent wrote into a 10,000 row chat.
+    public struct Collapsed: Sendable {
+        private var spans: [Range<Int>] = []
+
+        public init() {}
+
+        /// Spans are added in the order of the turns, which is the order of their rows.
+        public mutating func add(_ span: Range<Int>) { spans.append(span) }
+
+        public func contains(_ index: Int) -> Bool {
+            var low = 0
+            var high = spans.count
+            while low < high {
+                let middle = (low + high) / 2
+                if spans[middle].upperBound <= index {
+                    low = middle + 1
+                } else if index < spans[middle].lowerBound {
+                    high = middle
+                } else {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+
+    /// The activity groups that have rows to hide in the current drawing window.
+    public static func hiddenActivity(
+        work: TranscriptFold.Folds,
+        revealed: Set<Int>,
+        drawn: Range<Int>
+    ) -> [Int: Set<Int>] {
         var hiddenByWork: [Int: Set<Int>] = [:]
-        var turnByWork: [Int: Int] = [:]
-        var expandableTurns: Set<Int> = []
         for group in work.all where drawn.contains(group.span.lowerBound) {
             let hidden = TranscriptFold.hiddenIndices(group, revealed: revealed, drawn: drawn)
             guard !hidden.isEmpty else { continue }
             hiddenByWork[group.firstSeq] = hidden
-            if let turn = turns.turn(containing: group.span.lowerBound), turn.isComplete {
-                turnByWork[group.firstSeq] = turn.firstSeq
-                expandableTurns.insert(turn.firstSeq)
-            }
         }
-        return Disclosures(
-            hiddenByWork: hiddenByWork,
-            turnByWork: turnByWork,
-            expandableTurns: expandableTurns
-        )
+        return hiddenByWork
     }
 
     public static func folds<Facts: RandomAccessCollection>(

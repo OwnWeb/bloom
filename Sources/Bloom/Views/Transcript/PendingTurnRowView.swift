@@ -22,6 +22,7 @@ import BloomCore
 /// moves, and it is the runner that writes the row. Nothing an agent reads can contain a sentence
 /// nobody has sent it. See `Delivery`.
 struct PendingTurnRowView: View {
+    @AppStorage(TranscriptLinkPreferences.key) private var allowedLinkSchemes = ""
     var delivery: Delivery
     /// Where attachment paths resolve and which workspace opens when a pill is clicked.
     var home: TranscriptHome = .init()
@@ -125,6 +126,7 @@ struct PendingTurnRowView: View {
     /// typed words and a count. The full text goes to the agent untouched; only the drawing of
     /// the wait is summarised, the same bargain the sent bubble makes with its chips.
     private var displayText: String {
+        if let command = ShellCommand.split(delivery.body) { return "! \(command.command)" }
         guard let review = ReviewTurn.split(delivery.body) else {
             return attachmentTurn.body
         }
@@ -158,6 +160,7 @@ struct PendingTurnRowView: View {
                             previewing: { PromptAttachment.sent(path: $0).url(in: home.worktree) }
                         )
                     )
+                    .id(allowedLinkSchemes)
                     .background { chipProbe }
                 }
 

@@ -90,11 +90,24 @@ public indirect enum MarkdownBlock: Identifiable, Sendable, Hashable {
 
 /// A bounded hand-written parser keeps partial, rapidly changing transcript text cheap and deterministic.
 public enum MarkdownParser: Sendable {
-    public static func parse(_ text: String) -> [MarkdownBlock] {
-        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-        var parser = BlockParser(lines: normalized.components(separatedBy: "\n"), allowIndentedCode: true)
+    public static func parse(_ text: String, allowedSchemes: Set<String> = []) -> [MarkdownBlock] {
+        var parser = BlockParser(lines: lines(of: text), allowIndentedCode: true, allowedSchemes: allowedSchemes)
         return parser.parse()
+    }
+
+    /// The text's lines, and the lines each top-level block was read from. A block is read from
+    /// its own first line onwards with nothing carried over, so text cut where one starts parses
+    /// to the same blocks. See `TranscriptAnswerParts`.
+    public static func topLevelBlocks(of text: String) -> (lines: [String], blocks: [Range<Int>]) {
+        let lines = lines(of: text)
+        var parser = BlockParser(lines: lines, allowIndentedCode: true)
+        return (lines, parser.parseTracked().map(\.lines))
+    }
+
+    private static func lines(of text: String) -> [String] {
+        text.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .components(separatedBy: "\n")
     }
 }
 
@@ -109,35 +122,40 @@ private struct ListMarker {
 private struct BlockParser {
     let lines: [String]
     let allowIndentedCode: Bool
+    var allowedSchemes: Set<String> = []
     var index = 0
 
     mutating func parse() -> [MarkdownBlock] {
-        var blocks: [MarkdownBlock] = []
+        parseTracked().map(\.block)
+    }
+
+    mutating func parseTracked() -> [(block: MarkdownBlock, lines: Range<Int>)] {
+        var blocks: [(block: MarkdownBlock, lines: Range<Int>)] = []
         while index < lines.count {
             let previous = index
             if isBlank(lines[index]) {
                 index += 1
-            } else if let block = parseFence() {
-                blocks.append(block)
-            } else if let block = parseATXHeading() {
-                blocks.append(block)
-            } else if let block = parseQuote() {
-                blocks.append(block)
-            } else if let block = parseList() {
-                blocks.append(block)
-            } else if let block = parseIndentedCode() {
-                blocks.append(block)
-            } else if isThematicBreak(lines[index]) {
-                blocks.append(.thematicBreak)
-                index += 1
-            } else if let block = parseTable() {
-                blocks.append(block)
-            } else {
-                blocks.append(parseParagraphOrSetext())
+                continue
             }
+            let block = parseBlock()
             if index <= previous { index = previous + 1 }
+            blocks.append((block, previous..<index))
         }
         return blocks
+    }
+
+    private mutating func parseBlock() -> MarkdownBlock {
+        if let block = parseFence() { return block }
+        if let block = parseATXHeading() { return block }
+        if let block = parseQuote() { return block }
+        if let block = parseList() { return block }
+        if let block = parseIndentedCode() { return block }
+        if isThematicBreak(lines[index]) {
+            index += 1
+            return .thematicBreak
+        }
+        if let block = parseTable() { return block }
+        return parseParagraphOrSetext()
     }
 
     private mutating func parseFence() -> MarkdownBlock? {
@@ -169,7 +187,7 @@ private struct BlockParser {
         while content.last == "#" { content.removeLast() }
         content = content.trimmingCharacters(in: .whitespaces)
         index += 1
-        return .heading(level: count, inline: InlineParser.parse(content))
+        return .heading(level: count, inline: InlineParser.parse(content, allowedSchemes: allowedSchemes))
     }
 
     private mutating func parseQuote() -> MarkdownBlock? {
@@ -186,7 +204,7 @@ private struct BlockParser {
                 break
             }
         }
-        var nested = BlockParser(lines: quoted, allowIndentedCode: true)
+        var nested = BlockParser(lines: quoted, allowIndentedCode: true, allowedSchemes: allowedSchemes)
         return .blockQuote(blocks: nested.parse())
     }
 
@@ -239,9 +257,9 @@ private struct BlockParser {
 
             while itemLines.last.map(isBlank) == true { itemLines.removeLast() }
             tight = tight && !separated
-            let task = taskContent(itemLines)
+            let task = taskContent(itemLines, allowedSchemes: allowedSchemes)
             tasks.append(task)
-            var nested = BlockParser(lines: itemLines, allowIndentedCode: false)
+            var nested = BlockParser(lines: itemLines, allowIndentedCode: false, allowedSchemes: allowedSchemes)
             items.append(nested.parse())
         }
 
@@ -280,17 +298,17 @@ private struct BlockParser {
         while index < lines.count, lines[index].contains("|"), !isBlank(lines[index]) {
             var cells = tableCells(lines[index])
             if cells.count < alignments.count { cells += Array(repeating: "", count: alignments.count - cells.count) }
-            rows.append(cells.prefix(alignments.count).map(InlineParser.parse))
+            rows.append(cells.prefix(alignments.count).map { InlineParser.parse($0, allowedSchemes: allowedSchemes) })
             index += 1
         }
-        return .table(headers: headerCells.map(InlineParser.parse), rows: rows, alignments: alignments)
+        return .table(headers: headerCells.map { InlineParser.parse($0, allowedSchemes: allowedSchemes) }, rows: rows, alignments: alignments)
     }
 
     private mutating func parseParagraphOrSetext() -> MarkdownBlock {
         if index + 1 < lines.count, let level = setextLevel(lines[index + 1]), !isBlank(lines[index]) {
             let content = lines[index].trimmingCharacters(in: .whitespaces)
             index += 2
-            return .heading(level: level, inline: InlineParser.parse(content))
+            return .heading(level: level, inline: InlineParser.parse(content, allowedSchemes: allowedSchemes))
         }
 
         var paragraph: [String] = []
@@ -300,7 +318,7 @@ private struct BlockParser {
             paragraph.append(lines[index])
             index += 1
         }
-        return .paragraph(inline: InlineParser.parseLines(paragraph))
+        return .paragraph(inline: InlineParser.parseLines(paragraph, allowedSchemes: allowedSchemes))
     }
 
     private func startsBlock(_ line: String, at position: Int) -> Bool {
@@ -352,10 +370,18 @@ private func setextLevel(_ source: String) -> Int? {
     return nil
 }
 
+/// Asked of every line on every parse, so prose is turned away at its first character without
+/// copying the line. Leading indentation needs no trimming: every whitespace character is skipped.
 private func isThematicBreak(_ source: String) -> Bool {
-    let compact = trimUpToThreeSpaces(source).filter { !$0.isWhitespace }
-    guard compact.count >= 3, let first = compact.first, first == "-" || first == "*" || first == "_" else { return false }
-    return compact.allSatisfy { $0 == first }
+    guard let first = source.first(where: { !$0.isWhitespace }), first == "-" || first == "*" || first == "_" else {
+        return false
+    }
+    var count = 0
+    for character in source where !character.isWhitespace {
+        guard character == first else { return false }
+        count += 1
+    }
+    return count >= 3
 }
 
 private func quoteContent(_ source: String) -> String? {
@@ -391,31 +417,34 @@ private func listMarker(_ source: String) -> ListMarker? {
     return ListMarker(ordered: true, number: Int(digits) ?? 1, indent: indent, contentOffset: indent + digits.count + 1 + max(1, spaces), content: String(remainder.dropFirst(spaces)))
 }
 
-private func taskContent(_ lines: [String]) -> (checked: Bool, inline: [MarkdownInline])? {
+private func taskContent(_ lines: [String], allowedSchemes: Set<String>) -> (checked: Bool, inline: [MarkdownInline])? {
     guard let first = lines.first, first.count >= 3, first.first == "[" else { return nil }
     let chars = Array(first.prefix(3))
     guard chars[2] == "]", chars[1] == " " || chars[1] == "x" || chars[1] == "X" else { return nil }
     var content = String(first.dropFirst(3))
     if content.first == " " { content.removeFirst() }
     if lines.count > 1 { content += "\n" + lines.dropFirst().joined(separator: "\n") }
-    return (chars[1] != " ", InlineParser.parse(content))
+    return (chars[1] != " ", InlineParser.parse(content, allowedSchemes: allowedSchemes))
 }
 
 private func tableAlignments(_ source: String) -> [TableAlignment]? {
     let cells = tableCells(source)
     guard !cells.isEmpty else { return nil }
+    let trimmedSource = source.trimmingCharacters(in: .whitespaces)
+    let hasBorderPipes = trimmedSource.hasPrefix("|") && trimmedSource.hasSuffix("|")
+    let minimumSeparatorLength = hasBorderPipes ? 1 : 3
     var result: [TableAlignment] = []
     for cell in cells {
         let trimmed = cell.trimmingCharacters(in: .whitespaces)
         let leading = trimmed.hasPrefix(":")
         let trailing = trimmed.hasSuffix(":")
         let core = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: ":"))
-        // Three characters of separator, counting the colons. A shorter rule than that is far more
-        // often a sentence with pipes in it than a table, and the width check below is not enough
-        // on its own. Counting the colons is what lets the compact `:-:` and `--:` forms through:
-        // requiring three dashes as well would leave the most common way of writing a centred
-        // column rendering as a paragraph of pipes.
-        guard trimmed.count >= 3, !core.isEmpty, core.allSatisfy({ $0 == "-" }) else { return nil }
+        // Three characters of separator, counting the colons, unless the line is fenced by pipes
+        // at both ends. A shorter rule than that is far more often a sentence with pipes in it
+        // than a table, and the width check below is not enough on its own. A fenced `| - | - |`
+        // is what Claude writes, and GFM accepts one dash, so it gets through: the header width
+        // check still has to match. Counting the colons is what lets `:-:` and `--:` through.
+        guard trimmed.count >= minimumSeparatorLength, !core.isEmpty, core.allSatisfy({ $0 == "-" }) else { return nil }
         result.append(leading && trailing ? .center : (trailing ? .trailing : .leading))
     }
     return result
@@ -450,7 +479,7 @@ private func tableCells(_ source: String) -> [String] {
 private enum InlineParser {
     private static let cache = MarkdownInlineCache()
 
-    static func parseLines(_ lines: [String]) -> [MarkdownInline] {
+    static func parseLines(_ lines: [String], allowedSchemes: Set<String>) -> [MarkdownInline] {
         var output: [MarkdownInline] = []
         for (offset, raw) in lines.enumerated() {
             var line = raw
@@ -462,36 +491,47 @@ private enum InlineParser {
                 while line.last == " " { line.removeLast() }
                 hardBreak = true
             }
-            output += parse(line)
+            output += parse(line, allowedSchemes: allowedSchemes)
             if offset < lines.count - 1 { output.append(hardBreak ? .lineBreak : .text(" ")) }
         }
         return coalesced(output)
     }
 
-    static func parse(_ source: String) -> [MarkdownInline] {
-        cache.value(for: source) {
-            var scanner = Scanner(source)
+    static func parse(_ source: String, allowedSchemes: Set<String>) -> [MarkdownInline] {
+        cache.value(for: source, allowedSchemes: allowedSchemes) {
+            var scanner = Scanner(source, allowedSchemes: allowedSchemes)
             return coalesced(scanner.run())
         }
     }
 
+    /// The scanner emits plain text a character at a time. Joined in one buffer, because rebuilding
+    /// the last run for each character copied the whole run again every time.
     private static func coalesced(_ input: [MarkdownInline]) -> [MarkdownInline] {
         var result: [MarkdownInline] = []
+        var pending = ""
+        var hasPending = false
         for value in input {
-            if case let .text(text) = value, case let .text(previous)? = result.last {
-                result[result.count - 1] = .text(previous + text)
-            } else {
-                result.append(value)
+            if case let .text(text) = value {
+                pending += text
+                hasPending = true
+                continue
             }
+            if hasPending { result.append(.text(pending)) }
+            pending = ""
+            hasPending = false
+            result.append(value)
         }
+        if hasPending { result.append(.text(pending)) }
         return result
     }
 
     private struct Scanner {
         let source: String
+        let allowedSchemes: Set<String>
         var cursor: String.Index
 
-        init(_ source: String) {
+        init(_ source: String, allowedSchemes: Set<String>) {
+            self.allowedSchemes = allowedSchemes
             self.source = source
             cursor = source.startIndex
         }
@@ -551,7 +591,7 @@ private enum InlineParser {
             let text = String(source[source.index(after: cursor)..<closeText])
             let url = String(source[source.index(after: openURL)..<closeURL]).trimmingCharacters(in: .whitespaces)
             guard !url.isEmpty else { return false }
-            result.append(.link(text: InlineParser.parse(text), url: url))
+            result.append(.link(text: InlineParser.parse(text, allowedSchemes: allowedSchemes), url: url))
             cursor = source.index(after: closeURL)
             return true
         }
@@ -579,17 +619,20 @@ private enum InlineParser {
             guard source[cursor] == "<", let close = source[cursor...].firstIndex(of: ">") else { return false }
             let start = source.index(after: cursor)
             let value = String(source[start..<close])
-            guard value.hasPrefix("https://") || value.hasPrefix("http://") else { return false }
-            result.append(.link(text: [.text(value)], url: value))
+            guard let link = LinkScan.links(in: value, allowedSchemes: allowedSchemes).first,
+                  link.text == value else { return false }
+            result.append(.link(text: [.text(value)], url: link.url))
             cursor = source.index(after: close)
             return true
         }
 
         mutating func consumeDelimited(_ marker: String, make: ([MarkdownInline]) -> MarkdownInline, into result: inout [MarkdownInline]) -> Bool {
-            guard source[cursor...].hasPrefix(marker) else { return false }
+            // Asked at every character for each marker: the generic prefix test only once the
+            // first character matches.
+            guard source[cursor] == marker.first, source[cursor...].hasPrefix(marker) else { return false }
             let contentStart = source.index(cursor, offsetBy: marker.count)
             guard contentStart < source.endIndex, let close = source.range(of: marker, range: contentStart..<source.endIndex)?.lowerBound, close > contentStart else { return false }
-            result.append(make(InlineParser.parse(String(source[contentStart..<close]))))
+            result.append(make(InlineParser.parse(String(source[contentStart..<close]), allowedSchemes: allowedSchemes)))
             cursor = source.index(close, offsetBy: marker.count)
             return true
         }
@@ -601,7 +644,7 @@ private enum InlineParser {
         /// never comes through here. This runs last in the chain, after the code span, so a
         /// backticked address has already been taken out of the line before it is asked about.
         mutating func consumeBareURL(into result: inout [MarkdownInline]) -> Bool {
-            guard let link = LinkScan.link(in: source, at: cursor) else { return false }
+            guard let link = LinkScan.link(in: source, at: cursor, allowedSchemes: allowedSchemes) else { return false }
             result.append(.link(text: [.text(link.text)], url: link.url))
             cursor = link.range.upperBound
             return true

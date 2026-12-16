@@ -1,66 +1,5 @@
 import Foundation
 
-/// A normalized check record keeps the UI independent of GitHub's two rollup shapes.
-public struct CheckRun: Sendable, Hashable, Identifiable {
-    public let name: String
-    public let status: String
-    public let conclusion: String?
-    public let detailsURL: String?
-    public let startedAt: Date?
-    public let completedAt: Date?
-    public let workflowName: String?
-    private let required: Bool?
-
-    public var id: String {
-        [workflowName, name, detailsURL].compactMap { $0 }.joined(separator: ":")
-    }
-
-    /// Unknown requiredness is treated conservatively so older gh versions do not hide failures.
-    public var isRequired: Bool { required ?? true }
-
-    public init(
-        name: String,
-        status: String,
-        conclusion: String? = nil,
-        detailsURL: String? = nil,
-        startedAt: Date? = nil,
-        completedAt: Date? = nil,
-        workflowName: String? = nil,
-        isRequired: Bool? = nil
-    ) {
-        self.name = name
-        self.status = status
-        self.conclusion = conclusion
-        self.detailsURL = detailsURL
-        self.startedAt = startedAt
-        self.completedAt = completedAt
-        self.workflowName = workflowName
-        self.required = isRequired
-    }
-}
-
-/// Whether the GitHub CLI can be used, and if not, why not.
-///
-/// Two failures rather than one, because they are different problems: `gh` missing is fixed by
-/// installing it, `gh` signed out is fixed by signing in, and a sentence that covers both says
-/// nothing useful about either.
-public enum GitHubAccess: Sendable, Equatable {
-    case ready
-    case notInstalled
-    case signedOut
-}
-
-/// GitHub failures retain command context or invalid output without exposing unbounded output.
-public struct GitHubError: Error, Sendable, CustomStringConvertible {
-    public let message: String
-
-    public init(_ message: String) {
-        self.message = message
-    }
-
-    public var description: String { message }
-}
-
 private struct PullRequestPayload: Decodable {
     let number: Int?
     let title: String?
@@ -71,10 +10,18 @@ private struct PullRequestPayload: Decodable {
     let mergeStateStatus: String?
     let reviewDecision: String?
     let headRefName: String?
+    let baseRefName: String?
+    let headRevision: String?
     let statusCheckRollup: [CheckPayload]?
     /// When the pull request stopped being open. GitHub sets it for merged as well as closed, and
     /// leaves it null while the pull request is open, so one field answers both.
     let closedAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case number, title, url, state, isDraft, mergeable, mergeStateStatus, reviewDecision
+        case headRefName, baseRefName, statusCheckRollup, closedAt
+        case headRevision = "headRefOid"
+    }
 }
 
 /// The two fields choosing between several pull requests on one head name needs.
@@ -188,6 +135,7 @@ public enum GitHub {
     private static let unreadableChecks = UnreadableChecks()
     private static let fieldList = [
         "number", "title", "url", "state", "isDraft", "mergeable",
+        "baseRefName", "headRefOid",
         "mergeStateStatus", "reviewDecision", "headRefName", "statusCheckRollup",
         // Read for one reason: telling a pull request that ended before this workspace was
         // started apart from this workspace's own. See `PullRequestOwnership`.
@@ -301,6 +249,23 @@ public enum GitHub {
         // read as one.
         var arguments = ["pr", "create", "--base", base, "--title", title, "--body", body]
         if draft { arguments.append("--draft") }
+        return try await createPullRequest(arguments: arguments, worktree: worktree)
+    }
+
+    /// Uses the pushed commits for the body while keeping the workspace's chosen title.
+    public static func createPullRequestFromCommits(
+        worktree: String, base: String, title: String
+    ) async throws -> PullRequest {
+        guard Git.isValidBranchName(base) else {
+            throw GitHubError("refusing to open a pull request against '\(base)': not a valid branch name")
+        }
+        let arguments = ["pr", "create", "--base", base, "--title", title, "--fill"]
+        return try await createPullRequest(arguments: arguments, worktree: worktree)
+    }
+
+    private static func createPullRequest(
+        arguments: [String], worktree: String
+    ) async throws -> PullRequest {
         try await checkGH(arguments, worktree: worktree)
 
         // Through the same retry as every other read, or a token that cannot see check runs opens
@@ -354,14 +319,38 @@ public enum GitHub {
         return whole.stdout
     }
 
-    // Merging is not here, and its absence is the point.
-    //
-    // `gh pr merge` used to run from this file, followed by an explicit
-    // `git push --delete -- origin refs/heads/<branch>`, because `--delete-branch` makes gh check
-    // out the base branch and a worktree cannot check out the branch the main copy is standing on.
-    // Both commands now live in `MergeInstructions`, in the words the turn hands the workspace's
-    // agent, and everything that was known about them here is written down there. There is one
-    // way to merge a pull request in this app and it goes through the transcript.
+    /// Merge exactly the pull request and head commit the owner confirmed, with no override or
+    /// automatic merge flag. GitHub may put a repository with a merge queue into that queue.
+    /// The result says whether it has actually landed, rather than calling a queued request done.
+    public static func mergePullRequest(
+        _ expected: PullRequest, into base: String, method: MergeMethod,
+        squashMessage: SquashCommitMessage? = nil, worktree: String
+    ) async throws -> DirectMergeOutcome {
+        let (expectedHead, expectedBase) = try await DirectMergeCheck.confirmed(
+            expected, base: base, worktree: worktree
+        )
+        let current = try await snapshot(
+            forNumber: expected.number, worktree: worktree, maxAge: .zero
+        )?.pullRequest
+        try DirectMergeCheck.verify(current, against: expected, head: expectedHead, base: expectedBase)
+
+        let arguments = [
+            "pr", "merge", String(expected.number), method.flag,
+            "--match-head-commit", expectedHead,
+        ] + (method == .squash ? squashMessage?.mergeArguments ?? [] : [])
+        let result = try await run("gh", arguments, cwd: worktree, timeout: .seconds(60))
+        if !result.ok {
+            if let after = try? await snapshot(
+                forNumber: expected.number, worktree: worktree, maxAge: .zero
+            )?.pullRequest, after.isMerged { return .merged }
+            throw shellError(arguments: arguments, result: result)
+        }
+
+        guard let after = try? await snapshot(
+            forNumber: expected.number, worktree: worktree, maxAge: .zero
+        )?.pullRequest else { return .acceptedUnverified }
+        return after.isMerged ? .merged : .acceptedButOpen
+    }
 
     /// Pushes the current HEAD to `branch` on its configured publication remote.
     ///
@@ -668,6 +657,8 @@ public enum GitHub {
                 checksSummary: summary,
                 reviewDecision: payload.reviewDecision,
                 branch: payload.headRefName ?? "",
+                baseBranch: payload.baseRefName,
+                headRevision: payload.headRevision,
                 closedAt: parseDate(payload.closedAt)
             ),
             runs: runs
@@ -748,151 +739,5 @@ private extension CheckRun {
             "FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED",
             "STARTUP_FAILURE", "STALE",
         ].contains(conclusion.uppercased())
-    }
-}
-
-// MARK: - Creating a repository
-
-/// Who a new repository could belong to.
-public struct GitHubOwner: Sendable, Hashable, Identifiable {
-    public enum Kind: Sendable, Hashable {
-        case user
-        case organization
-    }
-
-    public let login: String
-    public let kind: Kind
-
-    public var id: String { login }
-
-    public init(login: String, kind: Kind) {
-        self.login = login
-        self.kind = kind
-    }
-}
-
-private struct LoginPayload: Decodable {
-    let login: String
-}
-
-public extension GitHub {
-    /// The accounts this token may create a repository under: the signed in user first, then every
-    /// organisation they belong to.
-    ///
-    /// Membership is not the same as permission. An organisation can forbid members from creating
-    /// repositories, and there is no cheap way to ask which ones do, so the list is what the user
-    /// belongs to and a refusal comes back from the create step with GitHub's own wording. Being
-    /// told "you are not allowed to create repositories in this org" is a better outcome than
-    /// hiding the org and leaving the user wondering where it went.
-    static func owners() async throws -> [GitHubOwner] {
-        let me = try await api(["user"], timeout: .seconds(20))
-        let user = try JSONDecoder().decode(LoginPayload.self, from: Data(me.utf8))
-
-        var owners = [GitHubOwner(login: user.login, kind: .user)]
-        // Organisations are a nicety. A token without `read:org` returns nothing useful here, and
-        // that must not stop somebody creating a repository under their own account.
-        if let orgs = try? await api(["user/orgs", "--paginate"], timeout: .seconds(20)),
-           let decoded = try? JSONDecoder().decode([LoginPayload].self, from: Data(orgs.utf8)) {
-            owners += decoded.map { GitHubOwner(login: $0.login, kind: .organization) }
-        }
-        return owners
-    }
-
-    /// Whether `owner/name` already exists.
-    ///
-    /// Three answers, not two. A check that could not reach GitHub returns `unknown` carrying the
-    /// reason, because reporting a name as free on the strength of a failed request is how a user
-    /// ends up pressing a button that fails after their folder has already been committed.
-    ///
-    /// One blind spot worth naming: a repository that exists but this token cannot see answers 404
-    /// like one that does not exist. That reads as available here and is refused by GitHub at
-    /// creation time, with GitHub's own sentence.
-    static func repositoryAvailability(owner: String, name: String) async -> NameAvailability {
-        guard GitHubRepositoryName.isValid(name), isPlausibleLogin(owner) else {
-            return .unknown("Bloom did not check that name.")
-        }
-        guard let result = try? await run(
-            "gh", ["api", "--silent", "repos/\(owner)/\(name)"], timeout: .seconds(15)
-        ) else {
-            return .unknown("Bloom could not reach GitHub to check that name.")
-        }
-        if result.ok { return .taken }
-
-        let output = result.stderr + result.stdout
-        if output.contains("HTTP 404") || output.localizedCaseInsensitiveContains("not found") {
-            return .available
-        }
-        return .unknown("Bloom could not check that name with GitHub.")
-    }
-
-    /// Creates an empty repository and returns the URL to add as `origin`.
-    ///
-    /// Nothing is pushed here. `gh repo create --source --push` would do the whole thing in one
-    /// call, and it is deliberately not used: the create and the push fail for different reasons
-    /// and leave the folder in different states, and a single exit code cannot tell the user which
-    /// of the two happened.
-    ///
-    /// `isPrivate` has no default. Publishing somebody's folder is not a thing to get by omission.
-    static func createRepository(
-        owner: String, name: String, isPrivate: Bool
-    ) async throws -> String {
-        if let problem = GitHubRepositoryName.problem(with: name) {
-            throw GitHubError(problem.sentence)
-        }
-        guard isPlausibleLogin(owner) else {
-            throw GitHubError("'\(owner)' is not a GitHub account name.")
-        }
-
-        let arguments = [
-            "repo", "create", "\(owner)/\(name)", isPrivate ? "--private" : "--public",
-        ]
-        let result = try await run("gh", arguments, timeout: .seconds(60))
-        guard result.ok else {
-            throw ShellError(
-                command: "gh " + arguments.joined(separator: " "),
-                status: result.status,
-                stderr: result.stderr.isEmpty ? result.stdout : result.stderr
-            )
-        }
-        return await remoteURL(owner: owner, name: name)
-    }
-
-    /// The address to give `origin`, in whichever protocol the user has told gh they prefer.
-    /// Somebody who clones over SSH everywhere should not get one HTTPS remote from Bloom.
-    static func remoteURL(owner: String, name: String) async -> String {
-        let configured = try? await run(
-            "gh", ["config", "get", "git_protocol"], timeout: .seconds(10)
-        )
-        let usesSSH = (configured?.ok ?? false) && configured?.trimmed == "ssh"
-        return usesSSH
-            ? "git@github.com:\(owner)/\(name).git"
-            : "https://github.com/\(owner)/\(name).git"
-    }
-
-    /// The page to open once a repository exists.
-    static func repositoryPage(owner: String, name: String) -> String {
-        "https://github.com/\(owner)/\(name)"
-    }
-
-    /// GitHub logins are alphanumerics and single hyphens. Checked because the login reaches gh as
-    /// part of a path and as part of a URL.
-    static func isPlausibleLogin(_ login: String) -> Bool {
-        guard !login.isEmpty, login.count <= 39, !login.hasPrefix("-"), !login.hasSuffix("-") else {
-            return false
-        }
-        return login.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
-    }
-
-    private static func api(_ path: [String], timeout: Duration) async throws -> String {
-        let arguments = ["api"] + path
-        let result = try await run("gh", arguments, timeout: timeout)
-        guard result.ok else {
-            throw ShellError(
-                command: "gh " + arguments.joined(separator: " "),
-                status: result.status,
-                stderr: result.stderr.isEmpty ? result.stdout : result.stderr
-            )
-        }
-        return result.stdout
     }
 }

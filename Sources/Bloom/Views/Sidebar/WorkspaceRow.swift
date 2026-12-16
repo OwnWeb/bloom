@@ -9,7 +9,7 @@ import BloomCore
 /// else on the row is secondary and is allowed to truncate.
 ///
 /// What the mark distinguishes is decided by `WorkspaceStatus`, not here, and how it is drawn by
-/// `WorkspaceStatusGlyph`, which the legend shares so the two cannot describe different marks. The
+/// `WorkspaceStatusGlyph`, which conversation rows also use. The
 /// verdict spans both halves of a workspace's life, the local one (setting up, running, unread,
 /// changed) and GitHub's (draft, checks, merged), because a column that shows only the local half
 /// cannot answer the question the user actually has, which is which of these is finished.
@@ -36,11 +36,6 @@ struct WorkspaceRow: View {
     var isRunning: Bool
     var isAwaitingPermission = false
     var isStarting = false
-    /// The project this row belongs to, drawn as a tile at the trailing edge, and only in the
-    /// status view: there the rows of six projects are interleaved by what each agent is doing, so
-    /// nothing else on the row says where the work lives. Nil in the project view, where the header
-    /// above the row already says it and a tile on every row would repeat it a dozen times.
-    var trailingRepo: Repo?
     /// How many subagents the running turn has, and whether their rows are open.
     ///
     /// The count is on the row rather than the rows being always drawn: a fan-out of six puts six
@@ -173,7 +168,7 @@ struct WorkspaceRow: View {
                             .monospacedDigit()
                             .labelStyle(SubagentFailureLabelStyle())
                             .foregroundStyle(isEmphasized ? Palette.textInverted : Palette.negative)
-                            .opacity(isHovered ? 0 : 1)
+                            .opacity(controlsShown ? 0 : 1)
                             .accessibilityLabel(subagentFailures == 1
                                 ? "1 subagent failed this turn"
                                 : "\(subagentFailures) subagents failed this turn")
@@ -181,19 +176,19 @@ struct WorkspaceRow: View {
 
                     if subagentCount > 0 {
                         subagentCountButton
-                            .opacity(isHovered ? 0 : 1)
+                            .opacity(controlsShown ? 0 : 1)
                             // The one yielding thing here that is a control, and an invisible
                             // control still takes clicks: hovering a row put a "Show subagents"
                             // hit target nobody could see just inboard of the archive box, so
                             // reaching for the archive occasionally folded a fan-out instead. The
-                            // counts and the tile beside it need no such line, because a label
+                            // counts beside it need no such line, because a label
                             // takes nothing either way.
-                            .allowsHitTesting(!isHovered)
+                            .allowsHitTesting(!controlsShown)
                     }
 
                     // In the layout, not overlaid, so a name shares the row with real counts
-                    // rather than running underneath them. Hidden while the pointer is here,
-                    // which is when the controls draw in their place.
+                    // rather than running underneath them. Hidden whenever the archive control
+                    // is shown, including while its confirmation stays open after hover ends.
                     //
                     // **Quiet, where it used to be green and red.** Two coloured numbers on every
                     // row of a dozen made the diff the loudest thing in a pane whose job is to say
@@ -206,19 +201,7 @@ struct WorkspaceRow: View {
                             compact: true,
                             quiet: true
                         )
-                        .opacity(isHovered ? 0 : 1)
-                    }
-
-                    if let trailingRepo {
-                        RepoIcon(repo: trailingRepo, size: Metrics.repoIconSmall)
-                            // Boxed to the archive button's width and centred in it, so the tile
-                            // stands in the same column as the control that replaces it under the
-                            // pointer. Drawn at its own 13 points inside a 20 point box, the tile
-                            // sat three points inboard of the archive box below it, which is the
-                            // near miss the owner photographed.
-                            .frame(width: SidebarMetrics.rowButton)
-                            .opacity(isHovered ? 0 : 1)
-                            .accessibilityHidden(true)
+                        .opacity(controlsShown ? 0 : 1)
                     }
                 }
             }
@@ -445,11 +428,10 @@ struct SidebarRowTrailingControl<Control: View>: ViewModifier {
 
     /// The mask that clears the ground under the controls while they are shown.
     ///
-    /// A full rectangle at rest, so it changes nothing, with an eraser over the trailing edge
-    /// that fades in with the controls: opaque behind the buttons themselves, thinning to nothing
-    /// over `controlsFade` more points. `destinationOut` inside a `compositingGroup` is what
-    /// punches alpha OUT of a mask that is otherwise solid; the obvious alternative, two mask
-    /// shapes switched by the hover, cannot animate between its states.
+    /// A full rectangle at rest, so it changes nothing. On hover the last button-width is clear,
+    /// with a short fade leading into it. Drawing the mask's alpha directly avoids the
+    /// `destinationOut` compositing group, which could leave a list row entirely blank until hover
+    /// caused SwiftUI to redraw it.
     ///
     /// A mask on the content rather than a plate behind the controls, because the row does not
     /// know what it is sitting on: the accent fill when selected with the keyboard, the quiet
@@ -457,24 +439,16 @@ struct SidebarRowTrailingControl<Control: View>: ViewModifier {
     /// the true ground, whichever that is, so the buttons stand on the same fill as the rest of
     /// the row.
     private var trailingYield: some View {
-        Rectangle()
-            .overlay(alignment: .trailing) {
-                LinearGradient(
-                    stops: [
-                        .init(color: .clear, location: 0),
-                        .init(
-                            color: .black,
-                            location: Self.controlsFade / (Self.controlsFade + Self.controlsWidth)
-                        ),
-                        .init(color: .black, location: 1),
-                    ],
-                    startPoint: .leading,
-                    endPoint: .trailing
-                )
-                .frame(width: Self.controlsFade + Self.controlsWidth)
-                .blendMode(.destinationOut)
-                .opacity(isShown ? 1 : 0)
-            }
-            .compositingGroup()
+        HStack(spacing: 0) {
+            Rectangle()
+            LinearGradient(
+                colors: [.white, isShown ? .clear : .white],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+            .frame(width: Self.controlsFade)
+            Color.white.opacity(isShown ? 0 : 1)
+                .frame(width: Self.controlsWidth)
+        }
     }
 }

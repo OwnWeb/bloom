@@ -157,13 +157,13 @@ private final class ProcessRecorder: @unchecked Sendable {
 /// travels inside `--settings`, which is documented and takes a JSON string as well as a path.
 @Suite("AgentRunner argv", .tags(.agentProtocol), .scratchDirectory)
 struct AgentRunnerArgvTests {
-    @Test("Ask Bloom receives host instructions on new and resumed conversations",
+    @Test("project-free conversations use no forced host prompt",
           arguments: [false, true], [false, true])
     func askBloomInstructions(hasWorkspace: Bool, resumed: Bool) {
         let session = Session(workspaceID: hasWorkspace ? WorkspaceID("w") : nil)
         let argv = AgentRunner.argv(session: session, resume: resumed ? "existing-chat" : nil)
 
-        #expect(value(of: "--append-system-prompt", in: argv) == (hasWorkspace ? nil : AskConversation.instructions))
+        #expect(value(of: "--append-system-prompt", in: argv) == nil)
         #expect(!argv.contains("--system-prompt"))
         #expect(value(of: "--resume", in: argv) == (resumed ? "existing-chat" : nil))
     }
@@ -365,6 +365,49 @@ struct AgentRunnerArgvTests {
         )
 
         #expect(argv.filter { $0 == "--settings" }.count == 1)
+    }
+
+    @Test("the advisor reaches the CLI as a setting, never as a flag")
+    func passesTheAdvisor() {
+        let argv = AgentRunner.argv(
+            session: Session(workspaceID: WorkspaceID("w")), resume: nil, advisor: .consult(.opus)
+        )
+
+        #expect(value(of: "--settings", in: argv) == #"{"advisorModel":"opus"}"#)
+        #expect(!argv.contains("--advisor"))
+    }
+
+    @Test("the advisor and the output style share the one settings object")
+    func advisorSharesTheSettingsObject() {
+        let argv = AgentRunner.argv(
+            session: Session(workspaceID: WorkspaceID("w")),
+            resume: nil,
+            outputStyle: "Concise",
+            advisor: .consult(.fable)
+        )
+
+        #expect(argv.filter { $0 == "--settings" }.count == 1)
+        #expect(value(of: "--settings", in: argv) == #"{"advisorModel":"fable","outputStyle":"Concise"}"#)
+    }
+
+    /// Stating nothing is what leaves an `advisorModel` in the user's own Claude settings alone.
+    @Test("an advisor nobody chose sends no settings at all")
+    func unsetAdvisorSendsNothing() {
+        let argv = AgentRunner.argv(
+            session: Session(workspaceID: WorkspaceID("w")), resume: nil, advisor: .consult(.inherit)
+        )
+
+        #expect(!argv.contains("--settings"))
+    }
+
+    /// Off goes through the environment, so argv must not also name a model.
+    @Test("an advisor switched off sends no advisor model")
+    func offAdvisorSendsNoModel() {
+        let argv = AgentRunner.argv(
+            session: Session(workspaceID: WorkspaceID("w")), resume: nil, outputStyle: "Concise", advisor: .off
+        )
+
+        #expect(value(of: "--settings", in: argv) == #"{"outputStyle":"Concise"}"#)
     }
 
     /// The same, for the same reason. Both keys are in the user's database already.
@@ -788,6 +831,63 @@ struct AgentRunnerProcessTests {
         #expect(process.launch.arguments[index + 1] == #"{"outputStyle":"Concise"}"#)
     }
 
+    @Test("the stored advisor reaches the process the runner spawns")
+    func spawnsWithTheStoredAdvisor() async throws {
+        let store = try makeTestStore("agent")
+        let session = try await makeSession(store)
+        try await store.setSetting(AppDefaults.Key.advisor, ClaudeAdvisor.opus.rawValue)
+
+        let recorder = ProcessRecorder()
+        let runner = AgentRunner(
+            workspacePath: "/tmp/w", session: session, store: store, makeProcess: recorder.factory
+        )
+
+        try await runner.send("hello")
+
+        let process = try #require(recorder.last)
+        let index = try #require(process.launch.arguments.firstIndex(of: "--settings"))
+        #expect(process.launch.arguments[index + 1] == #"{"advisorModel":"opus"}"#)
+        #expect(process.launch.environment[AdvisorLaunch.disableVariable] == nil)
+    }
+
+    @Test("a chat's own advisor wins over the one in Settings")
+    func chatAdvisorWinsOverSettings() async throws {
+        let store = try makeTestStore("agent")
+        let session = try await makeSession(store)
+        try await store.setSetting(AppDefaults.Key.advisor, ClaudeAdvisor.opus.rawValue)
+        try await store.setSetting(ChatAdvisor.key(sessionID: session.id), ChatAdvisor.sonnet.rawValue)
+
+        let recorder = ProcessRecorder()
+        let runner = AgentRunner(
+            workspacePath: "/tmp/w", session: session, store: store, makeProcess: recorder.factory
+        )
+
+        try await runner.send("hello")
+
+        let process = try #require(recorder.last)
+        let index = try #require(process.launch.arguments.firstIndex(of: "--settings"))
+        #expect(process.launch.arguments[index + 1] == #"{"advisorModel":"sonnet"}"#)
+    }
+
+    @Test("a chat switched off disables the advisor tool and names no model")
+    func chatAdvisorOffDisablesTheTool() async throws {
+        let store = try makeTestStore("agent")
+        let session = try await makeSession(store)
+        try await store.setSetting(AppDefaults.Key.advisor, ClaudeAdvisor.opus.rawValue)
+        try await store.setSetting(ChatAdvisor.key(sessionID: session.id), ChatAdvisor.off.rawValue)
+
+        let recorder = ProcessRecorder()
+        let runner = AgentRunner(
+            workspacePath: "/tmp/w", session: session, store: store, makeProcess: recorder.factory
+        )
+
+        try await runner.send("hello")
+
+        let process = try #require(recorder.last)
+        #expect(!process.launch.arguments.contains("--settings"))
+        #expect(process.launch.environment[AdvisorLaunch.disableVariable] == "1")
+    }
+
     @Test("the stored executable reaches the process the runner spawns")
     func spawnsWithTheStoredExecutable() async throws {
         let store = try makeTestStore("agent-executable")
@@ -805,6 +905,55 @@ struct AgentRunnerProcessTests {
         try await runner.send("hello")
 
         #expect(try #require(recorder.last).launch.executable == "/tmp/tools/claude")
+    }
+
+    @Test("asks the running process what fills its window, and keeps the answer out of the transcript")
+    func asksForTheContextBreakdown() async throws {
+        let store = try makeTestStore("agent-context")
+        let session = try await makeSession(store)
+        let recorder = ProcessRecorder()
+        let runner = AgentRunner(
+            workspacePath: "/tmp/w", session: session, store: store, makeProcess: recorder.factory
+        )
+        #expect(await runner.contextBreakdown() == nil)
+
+        try await runner.send("hello")
+        let process = try #require(recorder.last)
+        async let asked = runner.contextBreakdown()
+        await waitUntil("the ask was written") { process.stdin.count == 2 }
+        let request = try #require(JSONValue.parse(process.stdin[1]))
+        #expect(request["request"]?["subtype"]?.stringValue == "get_context_usage")
+        let id = try #require(request["request_id"]?.stringValue)
+
+        process.emit("""
+        {"type":"control_response","response":{"subtype":"success","request_id":"\(id)","response":{"categories":[\
+        {"name":"System prompt","tokens":2304,"kind":"used"},\
+        {"name":"MCP tools (deferred)","tokens":19995,"kind":"deferred"},\
+        {"name":"Messages","tokens":10527,"kind":"used"},\
+        {"name":"Free space","tokens":942069,"kind":"free"}]}}}
+        """)
+
+        #expect(await asked == ContextBreakdown(categories: [
+            .init(name: "System prompt", tokens: 2304),
+            .init(name: "Messages", tokens: 10527),
+        ]))
+        #expect(try await store.messageCount(sessionID: session.id) == 1)
+    }
+
+    @Test("an ask the process dies under answers nil")
+    func contextBreakdownEndsWithTheProcess() async throws {
+        let store = try makeTestStore("agent-context-exit")
+        let session = try await makeSession(store)
+        let recorder = ProcessRecorder()
+        let runner = AgentRunner(
+            workspacePath: "/tmp/w", session: session, store: store, makeProcess: recorder.factory
+        )
+        try await runner.send("hello")
+        let process = try #require(recorder.last)
+        async let asked = runner.contextBreakdown()
+        await waitUntil("the ask was written") { process.stdin.count == 2 }
+        process.endOutput()
+        #expect(await asked == nil)
     }
 
     /// The other half, and the one that matters more: a session nobody has set a style on spawns

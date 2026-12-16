@@ -40,6 +40,18 @@ public struct ArchiveHazards: Sendable, Hashable {
     }
 }
 
+/// Which agent asked for an archive that now waits on the owner.
+///
+/// The dialogue reads exactly like the owner's own sidebar archive otherwise, and it arrives with
+/// nothing pressed: a confirmation the owner never asked for, naming a workspace they may not have
+/// been looking at, reads as the app deciding to delete it on its own.
+public enum ArchiveRequester: Sendable, Hashable {
+    /// The agent working in this workspace, whose turn has ended.
+    case ownAgent
+    /// Any other agent: one that started this workspace, or a client of the owner's own.
+    case otherAgent
+}
+
 /// An archive the app refused to carry out, waiting on the user, in the words the dialogue uses.
 ///
 /// It carries the report rather than a yes or no question, because "are you sure?" tells the user
@@ -80,6 +92,11 @@ public struct ArchiveRequest: Identifiable, Sendable {
     public var problem: String?
     /// What the app knows about this workspace that git does not. See `ArchiveHazards`.
     public var hazards: ArchiveHazards
+    /// The agent that asked, or nil when the owner did. See `ArchiveRequester`.
+    public var requester: ArchiveRequester?
+    /// What that agent said when it asked, carried so that an archive offered to the owner and
+    /// confirmed later still says why. See `ArchiveReason`.
+    public var reason: String?
 
     public init(
         workspace: Workspace,
@@ -148,9 +165,32 @@ public struct ArchiveRequest: Identifiable, Sendable {
     /// dialogue to say something the name above it had already said. What has to be read here is
     /// the lists, so the path is gone and the name identifies the workspace, which is what it does
     /// everywhere else in the app.
+    /// The notice after an archive that left the folder where it was, in the core so the two
+    /// reasons it happens are told apart where a test can hold them.
+    public static func preservedFolderNotice(for workspace: Workspace, path: String) -> String {
+        if workspace.kind == .projectCheckout {
+            return "\(workspace.name) was archived. The project\u{2019}s own checkout at `\(path)` "
+                + "was left as it is, and the archive script was skipped."
+        }
+        return "\(workspace.name) was archived. Its folder at `\(path)` and its branch "
+            + "were kept because Git no longer recognizes the folder as a worktree. "
+            + "The archive script was skipped."
+    }
+
     public var message: String {
         var text = "\u{201C}\(workspace.name)\u{201D}\n\n"
-        if let path = report.preservedFolderPath {
+        switch requester {
+        case .ownAgent?:
+            text += "The agent working in this workspace asked to archive it when its turn ended.\n\n"
+        case .otherAgent?:
+            text += "An agent asked to archive this workspace.\n\n"
+        case nil:
+            break
+        }
+        if workspace.kind == .projectCheckout {
+            text += "This is the project\u{2019}s own checkout. Its folder, its branch and its "
+            text += "files are left exactly as they are, and the archive script is skipped."
+        } else if let path = report.preservedFolderPath {
             text += "Git no longer recognizes this folder as a worktree. "
             text += "The folder at \(path) and the branch are kept. The archive script is skipped."
         } else {

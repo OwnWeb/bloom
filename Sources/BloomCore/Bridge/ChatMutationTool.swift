@@ -37,6 +37,7 @@ public struct BridgeChatSummary: Sendable, Equatable {
     var json: JSONValue {
         .object([
             "chat_id": .string(chatID.rawValue),
+            "link": .string(WorkspaceLink.address(workspace: workspaceID, chat: chatID)),
             "title": .string(title),
             "agent": .string(agent.rawValue),
             "model": .string(model),
@@ -57,12 +58,18 @@ public struct ChatCreateOrder: Sendable, Equatable {
     public let agent: AgentKind?
     public let model: String?
     public let effort: String?
-    public let permissionMode: PermissionMode?
-    public let interactionMode: InteractionMode?
+    public internal(set) var permissionMode: PermissionMode?
+    public internal(set) var interactionMode: InteractionMode?
     public let fastMode: Bool?
     public let outputStyle: String?
     public let contextWindow: Int?
     public let terminalChat: Bool?
+    /// Sent unwrapped, so a slash command in it runs as one.
+    public let message: String?
+    /// The chat that asked for `message`, shown above it. Nil for the owner's own client.
+    public internal(set) var messageSender: String?
+    /// The asking chat's agent, which says what its modes mean.
+    public internal(set) var messageSenderAgent: AgentKind?
 
     public init(
         title: String? = nil,
@@ -74,7 +81,10 @@ public struct ChatCreateOrder: Sendable, Equatable {
         fastMode: Bool? = nil,
         outputStyle: String? = nil,
         contextWindow: Int? = nil,
-        terminalChat: Bool? = nil
+        terminalChat: Bool? = nil,
+        message: String? = nil,
+        messageSender: String? = nil,
+        messageSenderAgent: AgentKind? = nil
     ) {
         self.title = title
         self.agent = agent
@@ -86,6 +96,23 @@ public struct ChatCreateOrder: Sendable, Equatable {
         self.outputStyle = outputStyle
         self.contextWindow = contextWindow
         self.terminalChat = terminalChat
+        self.message = message
+        self.messageSender = messageSender
+        self.messageSenderAgent = messageSenderAgent
+    }
+}
+
+extension ChatCreateOrder {
+    /// An agent's message runs in its caller's modes on the new chat's agent. A caller that may not
+    /// write stays so: Codex holds that as Plan or Read only (its `.auto`), the others as Plan.
+    public func modes(on agent: AgentKind) -> (permission: PermissionMode?, interaction: InteractionMode?) {
+        guard let sender = messageSenderAgent, sender != agent else { return (permissionMode, interactionMode) }
+        let readOnly = permissionMode == .plan || interactionMode == .plan
+            || (sender == .codex && permissionMode == .auto)
+        if InteractionMode.supports(agent) {
+            return (readOnly ? .auto : permissionMode?.nearest(on: agent), readOnly ? .plan : .build)
+        }
+        return (readOnly ? .plan : permissionMode?.nearest(on: agent), .build)
     }
 }
 
@@ -98,6 +125,8 @@ public enum ChatCreateOutcome: Sendable, Equatable {
 /// What happened when the app was asked to close a chat in a workspace.
 public enum ChatCloseOutcome: Sendable, Equatable {
     case closed(BridgeChatSummary)
+    /// The asking chat's own close, booked to run once its turn has ended.
+    case requested(BridgeChatSummary)
     case refused(String)
 }
 
@@ -111,7 +140,7 @@ public enum ChatRenameOutcome: Sendable, Equatable {
 /// per session, the tab arrangement and the active chat. Writing the row from a bridge handler
 /// would leave all three out of sync.
 public typealias ChatCreating = @Sendable (WorkspaceID, ChatCreateOrder) async -> ChatCreateOutcome
-public typealias ChatClosing = @Sendable (WorkspaceID, SessionID) async -> ChatCloseOutcome
+public typealias ChatClosing = @Sendable (WorkspaceID, SessionID, _ isAskingChat: Bool) async -> ChatCloseOutcome
 public typealias ChatRenaming =
     @Sendable (WorkspaceID, SessionID, String) async -> ChatRenameOutcome
 
@@ -120,25 +149,118 @@ public typealias ChatRenaming =
 /// This is separate from `SessionClosure`, which decides when the app asks for confirmation.
 /// A self-approved bridge call has nobody to ask, so it refuses instead. Leaving one chat behind
 /// is also what makes the two calls a handover rather than a way to empty another workspace.
+///
+/// The asking chat is always mid turn, so its own close waits for that turn to end, as
+/// `workspace_archive` does for its own workspace.
 public enum BridgeChatClosure {
-    public static func refusal(
-        title: String,
-        isRunning: Bool,
-        otherTopLevelChats: Int
-    ) -> String? {
-        if isRunning {
+    public struct Request: Sendable, Equatable {
+        public let title: String
+        public let isRunning: Bool
+        public let isAskingChat: Bool
+        public let isTerminalChat: Bool
+        public let otherTopLevelChats: Int
+
+        public init(
+            title: String, isRunning: Bool, isAskingChat: Bool = false,
+            isTerminalChat: Bool = false, otherTopLevelChats: Int
+        ) {
+            self.title = title
+            self.isRunning = isRunning
+            self.isAskingChat = isAskingChat
+            self.isTerminalChat = isTerminalChat
+            self.otherTopLevelChats = otherTopLevelChats
+        }
+    }
+
+    public enum Verdict: Sendable, Equatable {
+        case closeNow
+        case closeAfterTurn
+        case refused(String)
+    }
+
+    public static func verdict(_ request: Request) -> Verdict {
+        if request.isAskingChat, let refusal = askingChatRefusal(request) { return .refused(refusal) }
+        if request.isRunning, !request.isAskingChat {
+            return .refused("""
+                The chat '\(request.title)' is still working, so Bloom did not close it. Wait for the \
+                turn to finish or stop it in the app.
+                """)
+        }
+        if request.otherTopLevelChats <= 0 {
+            return .refused(request.isAskingChat
+                ? """
+                    This is the workspace's last top-level chat, so Bloom will not close it. To \
+                    finish with the workspace, call workspace_archive. To hand over, call \
+                    chat_create first.
+                    """
+                : """
+                    That is the workspace's last top-level chat. Call chat_create first, then close \
+                    this one.
+                    """)
+        }
+        return request.isRunning ? .closeAfterTurn : .closeNow
+    }
+
+    private static func askingChatRefusal(_ request: Request) -> String? {
+        // A terminal chat's turn ends in its terminal, where no booking would ever be run.
+        if request.isTerminalChat {
             return """
-                The chat '\(title)' is still working, so Bloom did not close it. Wait for the turn \
-                to finish or stop it in the app.
+                This chat runs in a terminal, where Bloom does not see its turn end, so it cannot \
+                close itself. Ask the owner to close it.
                 """
         }
-        if otherTopLevelChats <= 0 {
-            return """
-                That is the workspace's last top-level chat. Call chat_create first, then close \
-                this one.
-                """
+        // Stopped while the call was in flight: closing now would contradict the Stop.
+        if !request.isRunning {
+            return "Your turn was stopped, so Bloom did not close this chat."
         }
         return nil
+    }
+
+    /// What the app knows when the turn that booked a close has ended.
+    public struct TurnEnd: Sendable, Equatable {
+        public let wasStopped: Bool
+        public let failed: Bool
+        public let isAwaitingLimitResume: Bool
+        /// A new turn, or an agent this chat started with agent_start, is still working.
+        public let isWorking: Bool
+        public let hasQueuedMessages: Bool
+        public let otherTopLevelChats: Int
+
+        public init(
+            wasStopped: Bool = false, failed: Bool = false, isAwaitingLimitResume: Bool = false,
+            isWorking: Bool = false, hasQueuedMessages: Bool = false, otherTopLevelChats: Int
+        ) {
+            self.wasStopped = wasStopped
+            self.failed = failed
+            self.isAwaitingLimitResume = isAwaitingLimitResume
+            self.isWorking = isWorking
+            self.hasQueuedMessages = hasQueuedMessages
+            self.otherTopLevelChats = otherTopLevelChats
+        }
+    }
+
+    public enum BookedClose: Sendable, Equatable {
+        case close
+        /// The owner stepped in, so this is news rather than something to act on.
+        case dropped(String)
+        /// Something the owner may want to see to: the chat stays open.
+        case refused(String)
+    }
+
+    /// Whether a chat's own booked close goes ahead, with the reason written for the owner,
+    /// because the agent that asked has no turn left to hear it.
+    public static func atTurnEnd(_ end: TurnEnd) -> BookedClose {
+        if end.wasStopped { return .dropped("You stopped that turn, so it stays open.") }
+        if end.failed { return .refused("Its turn failed, so it stays open for you to see why.") }
+        if end.isAwaitingLimitResume {
+            return .refused("It hit the usage limit and is waiting to resume, so it stays open.")
+        }
+        if end.isWorking {
+            return .refused("It, or an agent it started, is still working, so it stays open.")
+        }
+        if end.hasQueuedMessages { return .refused("A message is queued for it, so it stays open.") }
+        if end.otherTopLevelChats <= 0 { return .refused("It is the workspace's last chat, so it stays open.") }
+        return .close
     }
 }
 
@@ -159,7 +281,12 @@ public struct ChatCreateTool: BridgeToolHandling {
             agent, model, reasoning effort, permission mode, work mode, fast mode, output style \
             and Codex context window, plus whether the chat runs in a visible terminal. The new \
             chat becomes the workspace's active destination. \
-            For a handover, close the old chat next, then workspace_say starts work in the new one.
+            Pass 'message' to start a turn in the new chat with it, as though the owner had typed \
+            it, so a slash command runs. Only in your own workspace, and only while no other \
+            chat there is working, in your own permission and work modes, headed with your chat's name: a \
+            message to another workspace goes through workspace_say. \
+            A chat started with a message is never terminal-backed. \
+            For a handover, close the old chat next.
 
             Without 'workspace' it adds the chat to your own workspace. Pass a workspace id from \
             workspace_list, or a name no other active workspace shares, to add it somewhere else. \
@@ -233,6 +360,12 @@ public struct ChatCreateTool: BridgeToolHandling {
                         "Whether to run the agent in a visible terminal-backed chat. Omit it to use the app default."
                     ),
                 ]),
+                "message": .object([
+                    "type": .string("string"),
+                    "description": .string(
+                        "The first message, which starts a turn in the new chat. Your own workspace only."
+                    ),
+                ]),
             ]),
             "required": .array([]),
             "additionalProperties": .bool(false),
@@ -240,7 +373,7 @@ public struct ChatCreateTool: BridgeToolHandling {
     )
 
     public func call(_ request: MCPRequest, as identity: BridgeIdentity, store: Store) async -> BridgeToolResult {
-        let order: ChatCreateOrder
+        var order: ChatCreateOrder
         switch Self.order(from: request) {
         case .failure(let refusal): return .failure(refusal.sentence)
         case .success(let parsed): order = parsed
@@ -255,6 +388,13 @@ public struct ChatCreateTool: BridgeToolHandling {
                 target = resolved
             }
             let workspaceID = target.workspaceID
+            if order.message != nil, identity.role != .owner {
+                let sessions = try await store.sessions(workspaceID: workspaceID)
+                switch Self.messageOrder(order, from: identity, into: workspaceID, among: sessions) {
+                case .failure(let refusal): return .failure(refusal.sentence)
+                case .success(let headed): order = headed
+                }
+            }
 
             switch await create(workspaceID, order) {
             case .created(let summary):
@@ -265,6 +405,49 @@ public struct ChatCreateTool: BridgeToolHandling {
         } catch {
             return .failure("Bloom could not create the chat: \(error.localizedDescription)")
         }
+    }
+
+    /// A self-approved turn needs brakes, as `agent_start` and `workspace_say` have: the caller's
+    /// own workspace, permission mode and work mode, and one working chat beside it at a time, so a handover
+    /// passes and a fan-out or an escalation does not.
+    static func messageOrder(
+        _ order: ChatCreateOrder, from identity: BridgeIdentity, into workspaceID: WorkspaceID, among sessions: [Session]
+    ) -> Result<ChatCreateOrder, PaneRefusal> {
+        guard workspaceID == identity.workspaceID else {
+            return .failure(PaneRefusal(
+                "chat_create sends a 'message' only in your own workspace. Create the chat without it, then use workspace_say."
+            ))
+        }
+        guard let caller = sessions.first(where: { $0.id == identity.sessionID }) else {
+            return .failure(PaneRefusal("Bloom no longer has the chat asking, so it started no turn for it."))
+        }
+        if let asked = order.permissionMode, asked != caller.permissionMode {
+            return .failure(PaneRefusal(
+                "With a 'message', the new chat runs in your own permission mode, "
+                    + "'\(caller.permissionMode.rawValue)'. Leave 'permission_mode' out."
+            ))
+        }
+        if let asked = order.interactionMode, asked != caller.interactionMode {
+            return .failure(PaneRefusal(
+                "With a 'message', the new chat runs in your own work mode, "
+                    + "'\(caller.interactionMode.rawValue)'. Leave 'interaction_mode' out."
+            ))
+        }
+        let busy = sessions.contains {
+            $0.id != caller.id && $0.parentSessionID == nil && $0.sideConversationParentID == nil && $0.state.isMidTurn
+        }
+        guard !busy else {
+            return .failure(PaneRefusal(
+                "Another chat in this workspace is working or waiting for an answer, so chat_create did "
+                    + "not start a turn in a new one. Wait for it to finish, or create the chat without 'message'."
+            ))
+        }
+        var headed = order
+        headed.permissionMode = caller.permissionMode
+        headed.interactionMode = caller.interactionMode
+        headed.messageSender = ChatListTool.title(of: caller)
+        headed.messageSenderAgent = caller.agentKind
+        return .success(headed)
     }
 
     private static func order(from request: MCPRequest) -> Result<ChatCreateOrder, PaneRefusal> {
@@ -287,6 +470,19 @@ public struct ChatCreateTool: BridgeToolHandling {
         switch text(request, key: "output_style") {
         case .failure(let refusal): return .failure(refusal)
         case .success(let value): outputStyle = value
+        }
+        let message: String?
+        switch text(request, key: "message") {
+        case .failure where request.stringParam("message") != nil:
+            return .failure(PaneRefusal("'message' cannot be blank. Leave it out to send nothing."))
+        case .failure(let refusal): return .failure(refusal)
+        case .success(let value): message = value
+        }
+        if let message, message.count > WorkspaceSayTool.maximumLength {
+            return .failure(PaneRefusal(
+                "'message' is \(message.count) characters and chat_create takes up to "
+                    + "\(WorkspaceSayTool.maximumLength)."
+            ))
         }
 
         var agent: AgentKind?
@@ -339,6 +535,10 @@ public struct ChatCreateTool: BridgeToolHandling {
         case .bool(let value): terminalChat = value
         default: return .failure(PaneRefusal("'terminal_chat' must be true or false."))
         }
+        // A terminal chat reads as idle until its process is polled, which the brake cannot see.
+        if message != nil, terminalChat == true {
+            return .failure(PaneRefusal("'message' starts a turn in Bloom's own chat, so leave 'terminal_chat' out."))
+        }
 
         return .success(ChatCreateOrder(
             title: title,
@@ -350,7 +550,8 @@ public struct ChatCreateTool: BridgeToolHandling {
             fastMode: fastMode,
             outputStyle: outputStyle,
             contextWindow: contextWindow,
-            terminalChat: terminalChat
+            terminalChat: terminalChat,
+            message: message
         ))
     }
 
@@ -368,7 +569,8 @@ public struct ChatCreateTool: BridgeToolHandling {
     }
 }
 
-/// `chat_close`: close an idle top-level chat while preserving it in Recently Closed.
+/// `chat_close`: close an idle top-level chat, or the asking one once its turn ends, while
+/// preserving it in Recently Closed.
 public struct ChatCloseTool: BridgeToolHandling {
     private let close: ChatClosing
 
@@ -388,9 +590,15 @@ public struct ChatCloseTool: BridgeToolHandling {
             else. A client that is not working in a workspace must pass it. Use chat_list with the \
             same workspace to discover chat ids and disambiguate shared titles.
 
-            It refuses a chat whose agent is working and refuses the workspace's last top-level \
-            chat. For a handover, call chat_create first, then close the old chat. Subagent chats \
-            are managed with agent_stop instead.
+            You can close your own chat, the one chat_list marks 'current'. You are still running, \
+            so that call is a request: Bloom closes the chat once your turn has ended. Say \
+            everything you have to say in this same turn, because there will not be another one, \
+            and do not report the chat as closed.
+
+            It refuses any other chat whose agent is working, and the workspace's last top-level \
+            chat, your own included: to finish with the workspace, use workspace_archive. For a \
+            handover, call chat_create first, then close the old chat. Subagent chats are managed \
+            with agent_stop instead.
             """,
         inputSchema: .object([
             "type": .string("object"),
@@ -429,9 +637,14 @@ public struct ChatCloseTool: BridgeToolHandling {
             case .refused(let refusal): return .failure(refusal)
             }
 
-            switch await close(workspaceID, session.id) {
+            let isAskingChat = identity.role == .workspace && identity.sessionID == session.id
+            switch await close(workspaceID, session.id, isAskingChat) {
             case .closed(let summary):
                 return .json(summary.json)
+            case .requested(let summary):
+                var answer = summary.json.objectValue ?? [:]
+                answer["note"] = .string(Self.requestedNote)
+                return .json(.object(answer))
             case .refused(let refusal):
                 return .failure(refusal)
             }
@@ -439,6 +652,15 @@ public struct ChatCloseTool: BridgeToolHandling {
             return .failure("Bloom could not close the chat: \(error.localizedDescription)")
         }
     }
+
+    /// Says "requested" because a model that reads the close as done tells the owner so.
+    static let requestedNote = """
+        Closing this chat is requested, not done. Bloom closes it when this turn ends, unless the \
+        turn is stopped or fails, or a queued message or an agent you started still needs it; if \
+        it cannot, the owner is told why. The transcript stays in Recently Closed. This is your \
+        last turn in this chat, so finish what you have to say now, and do not report the chat as \
+        closed.
+        """
 }
 
 /// `chat_rename`: rename a top-level chat in this workspace or another one the caller names.

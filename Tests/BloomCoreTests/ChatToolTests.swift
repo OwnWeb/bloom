@@ -36,7 +36,7 @@ struct ChatToolTests {
     @Test("chat mutations are app-bound, available to both callers and self-approved")
     func mutationGates() {
         let create = ChatCreateTool { _, _ in .refused("unused") }
-        let close = ChatCloseTool { _, _ in .refused("unused") }
+        let close = ChatCloseTool { _, _, _ in .refused("unused") }
         let rename = ChatRenameTool { _, _, _ in .refused("unused") }
         let toolbox = BridgeToolbox(handlers: [create, close, rename])
 
@@ -165,6 +165,140 @@ struct ChatToolTests {
         ])
     }
 
+    @Test("create carries an agent's first message headed, in its permission mode, beside no working chat")
+    func createWithMessage() async throws {
+        let store = try makeTestStore("chat-create-message")
+        let (workspace, current, identity) = try await seed(store)
+        let (release, _) = try await other(store)
+        let recorder = ChatMutationRecorder(workspace: workspace)
+        let tool = ChatCreateTool { workspaceID, order in
+            await recorder.create(workspaceID: workspaceID, order: order)
+        }
+        var calling = current
+        calling.state = .running
+        calling.permissionMode = .acceptEdits
+        _ = try await store.upsert(calling)
+
+        let own = await tool.call(request(["message": .string("  /mr \n")]), as: identity, store: store)
+        let owner = await tool.call(
+            request(["workspace": .string("Release"), "message": .string("Tag it.")]), as: .owner, store: store
+        )
+        let elsewhere = await tool.call(
+            request(["workspace": .string("Release"), "message": .string("Tag it.")]), as: identity, store: store
+        )
+        let escalated = await tool.call(
+            request(["message": .string("/mr"), "permission_mode": .string("bypassPermissions")]),
+            as: identity, store: store
+        )
+        let sameMode = await tool.call(
+            request(["message": .string("/mr"), "permission_mode": .string("acceptEdits")]),
+            as: identity, store: store
+        )
+        let stranger = BridgeIdentity(sessionID: .new(), workspaceID: workspace.id, role: .workspace)
+        let orphan = await tool.call(request(["message": .string("/mr")]), as: stranger, store: store)
+        let tooLong = String(repeating: "a", count: WorkspaceSayTool.maximumLength + 1)
+        let overlong = await tool.call(request(["message": .string(tooLong)]), as: identity, store: store)
+        var working = Session(workspaceID: workspace.id, title: "Working")
+        working.state = .running
+        _ = try await store.upsert(working)
+        let terminal = await tool.call(
+            request(["message": .string("/mr"), "terminal_chat": .bool(true)]), as: identity, store: store
+        )
+        let beside = await tool.call(request(["message": .string("/mr")]), as: identity, store: store)
+
+        #expect(!own.isError, "\(own.text)")
+        #expect(!owner.isError, "\(owner.text)")
+        #expect(elsewhere.isError)
+        #expect(elsewhere.text.contains("workspace_say"))
+        #expect(!sameMode.isError, "\(sameMode.text)")
+        #expect(orphan.isError)
+        #expect(orphan.text.contains("no longer has the chat asking"))
+        #expect(escalated.isError)
+        #expect(escalated.text.contains("acceptEdits"))
+        #expect(overlong.isError)
+        #expect(terminal.isError)
+        #expect(terminal.text.contains("terminal_chat"))
+        #expect(beside.isError)
+        #expect(beside.text.contains("Another chat in this workspace is working"))
+        #expect(await recorder.created == [
+            .init(workspaceID: workspace.id, order: ChatCreateOrder(
+                permissionMode: .acceptEdits, interactionMode: .build,
+                message: "/mr", messageSender: "Current", messageSenderAgent: .claudeCode
+            )),
+            .init(workspaceID: release.id, order: ChatCreateOrder(message: "Tag it.")),
+            .init(workspaceID: workspace.id, order: ChatCreateOrder(
+                permissionMode: .acceptEdits, interactionMode: .build,
+                message: "/mr", messageSender: "Current", messageSenderAgent: .claudeCode
+            )),
+        ])
+    }
+
+    @Test("a message from a Plan chat cannot start a Build turn")
+    func createWithMessageKeepsPlanMode() async throws {
+        let store = try makeTestStore("chat-create-plan-message")
+        let (workspace, current, identity) = try await seed(store)
+        let recorder = ChatMutationRecorder(workspace: workspace)
+        let tool = ChatCreateTool { workspaceID, order in
+            await recorder.create(workspaceID: workspaceID, order: order)
+        }
+        var calling = current
+        calling.agentKind = .codex
+        calling.permissionMode = .acceptEdits
+        calling.interactionMode = .plan
+        calling.state = .running
+        _ = try await store.upsert(calling)
+
+        let inherited = await tool.call(request(["message": .string("Review this")]), as: identity, store: store)
+        let explicit = await tool.call(
+            request(["message": .string("Review this"), "interaction_mode": .string("plan")]),
+            as: identity, store: store
+        )
+        let build = await tool.call(
+            request(["message": .string("Edit this"), "interaction_mode": .string("build")]),
+            as: identity, store: store
+        )
+
+        #expect(!inherited.isError, "\(inherited.text)")
+        #expect(!explicit.isError, "\(explicit.text)")
+        #expect(build.isError)
+        #expect(build.text.contains("own work mode"))
+        #expect(await recorder.created == [
+            .init(workspaceID: workspace.id, order: ChatCreateOrder(
+                permissionMode: .acceptEdits, interactionMode: .plan,
+                message: "Review this", messageSender: "Current", messageSenderAgent: .codex
+            )),
+            .init(workspaceID: workspace.id, order: ChatCreateOrder(
+                permissionMode: .acceptEdits, interactionMode: .plan,
+                message: "Review this", messageSender: "Current", messageSenderAgent: .codex
+            )),
+        ])
+    }
+
+    @Test("an agent's message stays read only on another agent, and keeps its modes on its own")
+    func messageModesAcrossAgents() {
+        func order(_ permission: PermissionMode, _ interaction: InteractionMode, from agent: AgentKind) -> ChatCreateOrder {
+            ChatCreateOrder(
+                permissionMode: permission, interactionMode: interaction, message: "Go",
+                messageSender: "Planner", messageSenderAgent: agent
+            )
+        }
+        let codexPlan = order(.acceptEdits, .plan, from: .codex)
+        let codexReadOnly = order(.auto, .build, from: .codex)
+        let codexApproval = order(.acceptEdits, .build, from: .codex)
+        let claudePlan = order(.plan, .build, from: .claudeCode)
+        let claudeAuto = order(.auto, .build, from: .claudeCode)
+        let ownerOrder = ChatCreateOrder(permissionMode: .plan, interactionMode: .build)
+
+        #expect(codexPlan.modes(on: .claudeCode) == (.plan, .build))
+        #expect(codexReadOnly.modes(on: .claudeCode) == (.plan, .build))
+        #expect(codexReadOnly.modes(on: .codex) == (.auto, .build))
+        #expect(codexApproval.modes(on: .grok) == (.acceptEdits, .build))
+        #expect(claudePlan.modes(on: .codex) == (.auto, .plan))
+        #expect(claudeAuto.modes(on: .codex) == (.auto, .build))
+        #expect(claudeAuto.modes(on: .grok) == (.auto, .build))
+        #expect(ownerOrder.modes(on: .codex) == (.plan, .build))
+    }
+
     @Test("create rejects malformed composer choices before asking the app")
     func createOptionRefusals() async throws {
         let store = try makeTestStore("chat-create-option-refusals")
@@ -193,13 +327,13 @@ struct ChatToolTests {
         crew.parentSessionID = current.id
         let member = try await store.upsert(crew)
         let recorder = ChatMutationRecorder(workspace: workspace)
-        let tool = ChatCloseTool { workspaceID, sessionID in
-            await recorder.close(workspaceID: workspaceID, sessionID: sessionID)
+        let tool = ChatCloseTool { workspaceID, sessionID, isAskingChat in
+            await recorder.close(workspaceID: workspaceID, sessionID: sessionID, isAskingChat: isAskingChat)
         }
 
         let closed = await tool.call(request(["chat": .string("Old chat")]), as: identity, store: store)
         #expect(!closed.isError, "\(closed.text)")
-        #expect(await recorder.closed == [.init(workspaceID: workspace.id, sessionID: other.id)])
+        #expect(await recorder.closed == [.init(workspaceID: workspace.id, sessionID: other.id, isAskingChat: false)])
 
         let crewResult = await tool.call(
             request(["chat": .string(member.id.rawValue)]), as: identity, store: store
@@ -218,7 +352,7 @@ struct ChatToolTests {
     func closeRefusal() async throws {
         let store = try makeTestStore("chat-close-refusal")
         let (_, current, identity) = try await seed(store)
-        let tool = ChatCloseTool { _, _ in .refused("That chat is still working.") }
+        let tool = ChatCloseTool { _, _, _ in .refused("That chat is still working.") }
 
         let result = await tool.call(
             request(["chat": .string(current.id.rawValue)]), as: identity, store: store
@@ -229,20 +363,110 @@ struct ChatToolTests {
 
     @Test("bridge close refuses work in flight and the last chat, but permits an idle neighbour")
     func closePolicy() {
-        let running = BridgeChatClosure.refusal(
-            title: "Claude", isRunning: true, otherTopLevelChats: 1
-        )
-        #expect(running?.contains("Claude") == true)
-        #expect(running?.contains("still working") == true)
+        let running = BridgeChatClosure.verdict(.init(title: "Claude", isRunning: true, otherTopLevelChats: 1))
+        guard case .refused(let busy) = running else {
+            Issue.record("a running neighbour was not refused: \(running)")
+            return
+        }
+        #expect(busy.contains("Claude"))
+        #expect(busy.contains("still working"))
 
-        let last = BridgeChatClosure.refusal(
-            title: "Claude", isRunning: false, otherTopLevelChats: 0
-        )
-        #expect(last?.contains("chat_create first") == true)
+        let last = BridgeChatClosure.verdict(.init(title: "Claude", isRunning: false, otherTopLevelChats: 0))
+        guard case .refused(let lastSentence) = last else {
+            Issue.record("the last chat was not refused: \(last)")
+            return
+        }
+        #expect(lastSentence.contains("chat_create first"))
 
-        #expect(BridgeChatClosure.refusal(
-            title: "Claude", isRunning: false, otherTopLevelChats: 1
-        ) == nil)
+        #expect(BridgeChatClosure.verdict(.init(title: "Claude", isRunning: false, otherTopLevelChats: 1)) == .closeNow)
+    }
+
+    @Test("the asking chat's own close waits for its turn, except as the last, a stopped or a terminal chat")
+    func closeOwnChatPolicy() {
+        func own(isRunning: Bool = true, isTerminalChat: Bool = false, others: Int = 1) -> BridgeChatClosure.Verdict {
+            BridgeChatClosure.verdict(.init(
+                title: "Current", isRunning: isRunning, isAskingChat: true,
+                isTerminalChat: isTerminalChat, otherTopLevelChats: others
+            ))
+        }
+        #expect(own() == .closeAfterTurn)
+
+        let refusals: [(BridgeChatClosure.Verdict, String)] = [
+            (own(others: 0), "workspace_archive"),
+            (own(isRunning: false), "stopped"),
+            (own(isTerminalChat: true), "terminal"),
+        ]
+        for (verdict, expected) in refusals {
+            guard case .refused(let sentence) = verdict else {
+                Issue.record("expected a refusal mentioning \(expected), got \(verdict)")
+                continue
+            }
+            #expect(sentence.contains(expected))
+        }
+    }
+
+    @Test("a booked close goes ahead only once nothing still needs the chat, and Stop is news")
+    func bookedCloseAtTurnEnd() {
+        #expect(BridgeChatClosure.atTurnEnd(.init(otherTopLevelChats: 1)) == .close)
+
+        guard case .dropped = BridgeChatClosure.atTurnEnd(.init(wasStopped: true, otherTopLevelChats: 1)) else {
+            Issue.record("Stop did not drop the booking")
+            return
+        }
+        let blockers: [BridgeChatClosure.TurnEnd] = [
+            .init(failed: true, otherTopLevelChats: 1),
+            .init(isAwaitingLimitResume: true, otherTopLevelChats: 1),
+            .init(isWorking: true, otherTopLevelChats: 1),
+            .init(hasQueuedMessages: true, otherTopLevelChats: 1),
+            .init(otherTopLevelChats: 0),
+        ]
+        for end in blockers {
+            guard case .refused(let reason) = BridgeChatClosure.atTurnEnd(end) else {
+                Issue.record("\(end) closed the chat")
+                continue
+            }
+            #expect(reason.contains("stays open"))
+        }
+    }
+
+    @Test("closing your own chat is flagged to the app and answered as requested, not closed")
+    func closeOwnChat() async throws {
+        let store = try makeTestStore("chat-close-own")
+        let (workspace, current, identity) = try await seed(store)
+        _ = try await store.upsert(Session(workspaceID: workspace.id, title: "Neighbour"))
+        let recorder = ChatMutationRecorder(workspace: workspace)
+        let tool = ChatCloseTool { workspaceID, sessionID, isAskingChat in
+            await recorder.close(workspaceID: workspaceID, sessionID: sessionID, isAskingChat: isAskingChat)
+        }
+
+        let result = await tool.call(request(["chat": .string(current.id.rawValue)]), as: identity, store: store)
+
+        #expect(!result.isError, "\(result.text)")
+        #expect(await recorder.closed == [.init(workspaceID: workspace.id, sessionID: current.id, isAskingChat: true)])
+        let answer = try #require(JSONValue.parse(result.text)?.objectValue)
+        #expect(answer["chat_id"] == .string(current.id.rawValue))
+        let note = try #require(answer["note"]?.stringValue)
+        #expect(note.contains("requested, not done"))
+        #expect(note.contains("do not report the chat as closed"))
+    }
+
+    @Test("only the chat holding the token counts as asking, never the owner's client")
+    func closeAskingChatIdentity() async throws {
+        let store = try makeTestStore("chat-close-asking")
+        let (workspace, current, identity) = try await seed(store)
+        let neighbour = try await store.upsert(Session(workspaceID: workspace.id, title: "Neighbour"))
+        let recorder = ChatMutationRecorder(workspace: workspace)
+        let tool = ChatCloseTool { workspaceID, sessionID, isAskingChat in
+            await recorder.close(workspaceID: workspaceID, sessionID: sessionID, isAskingChat: isAskingChat)
+        }
+
+        _ = await tool.call(request(["chat": .string(neighbour.id.rawValue)]), as: identity, store: store)
+        _ = await tool.call(request([
+            "workspace": .string(workspace.id.rawValue),
+            "chat": .string(current.id.rawValue),
+        ]), as: .owner, store: store)
+
+        #expect(await recorder.closed.map(\.isAskingChat) == [false, false])
     }
 
     @Test("rename resolves another workspace's chat and returns the previous title")
@@ -580,6 +804,7 @@ private actor ChatMutationRecorder {
     struct CloseCall: Sendable, Equatable {
         var workspaceID: WorkspaceID
         var sessionID: SessionID
+        var isAskingChat: Bool
     }
 
     struct RenameCall: Sendable, Equatable {
@@ -612,9 +837,9 @@ private actor ChatMutationRecorder {
         ))
     }
 
-    func close(workspaceID: WorkspaceID, sessionID: SessionID) -> ChatCloseOutcome {
-        closed.append(.init(workspaceID: workspaceID, sessionID: sessionID))
-        return .closed(BridgeChatSummary(
+    func close(workspaceID: WorkspaceID, sessionID: SessionID, isAskingChat: Bool) -> ChatCloseOutcome {
+        closed.append(.init(workspaceID: workspaceID, sessionID: sessionID, isAskingChat: isAskingChat))
+        let summary = BridgeChatSummary(
             chatID: sessionID,
             title: "Closed",
             agent: .claudeCode,
@@ -624,7 +849,8 @@ private actor ChatMutationRecorder {
             interactionMode: .build,
             workspaceID: workspace.id,
             workspace: workspace.name
-        ))
+        )
+        return isAskingChat ? .requested(summary) : .closed(summary)
     }
 
     func rename(workspaceID: WorkspaceID, sessionID: SessionID, title: String) -> ChatRenameOutcome {

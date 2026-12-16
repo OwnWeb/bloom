@@ -35,6 +35,9 @@ enum Log {
 
     static let crashes = Logger(subsystem: subsystem, category: "crashes")
 
+    /// A main thread that stopped answering, and which panes were laying out. See `StallWitness`.
+    static let stalls = Logger(subsystem: subsystem, category: "stalls")
+
     /// The launch sweep for project artwork, which is the only work the app does that nobody
     /// asked for and that changes something on screen. When a badge is suddenly a picture, this
     /// is where it says which projects it looked at and how long it spent.
@@ -62,6 +65,15 @@ enum Log {
 
     /// Run scripts: an autostart approval that could not be written, which is why nothing started.
     static let runScripts = Logger(subsystem: subsystem, category: "runScripts")
+
+    /// The login a chat runs under: a binding that could not be read, so its allowance reports
+    /// were dropped, and a thread copy that kept an account's own diverged version aside.
+    static let accounts = Logger(subsystem: subsystem, category: "accounts")
+
+    /// Where a conversation opened and why, and the row heights the table refused. Both put a
+    /// reader at the top or under a gap with nothing else to say so:
+    /// `log show --last 1h --predicate 'category == "transcript"'`.
+    static let transcript = Logger(subsystem: subsystem, category: "transcript")
 
     /// The app's own bundle id, so an instance running against `BLOOM_DB_PATH` for a test can be
     /// told apart from the one somebody is using.

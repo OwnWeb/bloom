@@ -35,6 +35,13 @@ enum PaneLayoutTiming {
         ])
     }
 
+    /// An event that takes no time, counted beside the passes so a lab step can say how often it
+    /// happened.
+    static func count(_ event: String) {
+        guard isEnabled else { return }
+        record(event, 0)
+    }
+
     /// Every pass, as `[startedMs, tookMs]`, for a report that has to say when as well as how long.
     static func timeline() -> [String: [[Double]]] { passes }
 
@@ -46,6 +53,7 @@ enum PaneLayoutTiming {
                 "passes": count,
                 "totalMs": total * 1000,
                 "meanMs": count > 0 ? total * 1000 / count : 0,
+                "maxMs": passes[pane]?.map { $0[1] }.max() ?? 0,
             ]
         }
         return result
@@ -57,6 +65,8 @@ private final class MeasuredHostingView: NSHostingView<AnyView> {
     var paneName = ""
 
     override func layout() {
+        StallWitness.enterLayout(paneName)
+        defer { StallWitness.leaveLayout(paneName) }
         guard PaneLayoutTiming.isEnabled else { return super.layout() }
         let started = CACurrentMediaTime()
         super.layout()
@@ -69,6 +79,7 @@ private final class PaneContainerView: NSView {
     private let host: NSView
     private let minimumWidth: CGFloat
     private let pinsTrailingEdge: Bool
+    private let fileDrop = WindowFileDrop()
     private static let resizeFadeKey = "bloom.pane.resize"
     var reflowStep: CGFloat? {
         didSet { fitHost() }
@@ -86,10 +97,34 @@ private final class PaneContainerView: NSView {
         wantsLayer = true
         host.translatesAutoresizingMaskIntoConstraints = false
         addSubview(host)
+        registerForDraggedTypes(AttachmentDrop.types)
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("not decoded from a nib") }
+
+    // A file let go anywhere in the pane that has no drop target of its own. See `WindowFileDrop`.
+    override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        fileDrop.entered(sender.draggingPasteboard, in: window, at: sender.draggingLocation)
+    }
+
+    override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        fileDrop.updated(in: window, at: sender.draggingLocation)
+    }
+
+    override func prepareForDragOperation(_ sender: any NSDraggingInfo) -> Bool { fileDrop.hasTarget }
+
+    override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        fileDrop.perform(sender.draggingPasteboard, in: window, at: sender.draggingLocation)
+    }
+
+    override func draggingExited(_ sender: (any NSDraggingInfo)?) { fileDrop.exited() }
+    override func draggingEnded(_ sender: any NSDraggingInfo) { fileDrop.exited() }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        fileDrop.windowChanged(to: window)
+    }
 
     override func setFrameSize(_ newSize: NSSize) {
         let widthMoved = abs(newSize.width - frame.width) > 0.5
@@ -134,6 +169,17 @@ private final class PaneContainerView: NSView {
         if host.frame != wanted { host.frame = wanted }
     }
 
+    /// A width that arrived at once rather than along a drag, taken as it is. Held and faded in
+    /// 150 ms later, an inspector appearing with a workspace drew the transcript twice.
+    func settleNow() {
+        settleWork?.cancel()
+        settleWork = nil
+        guard bounds.width > 0 else { return }
+        isSettled = true
+        settledWidth = bounds.width
+        fitHost()
+    }
+
     private func settleAfterResize() {
         settleWork?.cancel()
         settleWork = Task { @MainActor [weak self] in
@@ -167,6 +213,9 @@ private final class PaneContainerView: NSView {
 /// the split view gives it, and nothing SwiftUI measures ever travels back the other way.
 final class PaneViewController: NSViewController {
     private let host: MeasuredHostingView
+
+    /// See `PaneContainerView.settleNow`.
+    func settleNow() { (view as? PaneContainerView)?.settleNow() }
 
     var rootView: AnyView {
         get { host.rootView }
@@ -227,6 +276,10 @@ final class DetailSplitViewController: NSSplitViewController {
     /// Those frames must not reopen the title-bar band after the app has hidden the pane.
     private var isInspectorPresented = false
     private var isUpdating = false
+    /// AppKit can choose a new divider position when an item is expanded after showing a
+    /// conversation. Keep the width that was on screen before the collapse.
+    private var inspectorWidthBeforeCollapse: CGFloat?
+    private var needsInspectorWidthRestore = false
     private var collapseObservation: NSKeyValueObservation?
     var onInspectorPresentationChanged: ((Bool) -> Void)?
 
@@ -370,6 +423,7 @@ final class DetailSplitViewController: NSSplitViewController {
     /// A drag or a resize. Never a slide: the pane is where it is, and the title bar should follow
     /// it this frame rather than a quarter of a second from now.
     @objc private func paneFrameChanged() {
+        if needsInspectorWidthRestore { restoreInspectorWidth() }
         // AppKit can shrink the item's container while its hosted view keeps its minimum width.
         // The header follows the part still visible, including a drag that clips it to zero.
         let visibleWidth = inspectorHost.view.visibleRect.width
@@ -419,13 +473,22 @@ final class DetailSplitViewController: NSSplitViewController {
             paneFrameChanged()
             return
         }
+        if shouldCollapse {
+            inspectorWidthBeforeCollapse = inspectorHost.view.frame.width
+        }
         if !shouldCollapse { makeRoomForInspector(animated: animated) }
         // The animated setter runs a layout pass on every frame of the transition, and layout churn
         // is the condition this window has crashed under, so Reduce Motion turns it off rather than
         // merely shortening it.
         guard animated else {
             inspectorItem.isCollapsed = shouldCollapse
+            if !shouldCollapse {
+                needsInspectorWidthRestore = inspectorWidthBeforeCollapse != nil
+                restoreInspectorWidth()
+            }
             publishInspectorWidth(collapsed: shouldCollapse, sliding: false)
+            splitView.layoutSubtreeIfNeeded()
+            detailHost.settleNow()
             return
         }
 
@@ -453,7 +516,28 @@ final class DetailSplitViewController: NSSplitViewController {
             context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
             inspectorItem.animator().isCollapsed = shouldCollapse
             publishInspectorWidth(collapsed: shouldCollapse, sliding: true)
+        } completionHandler: { [weak self] in
+            MainActor.assumeIsolated {
+                if !shouldCollapse {
+                    self?.needsInspectorWidthRestore = self?.inspectorWidthBeforeCollapse != nil
+                    self?.restoreInspectorWidth()
+                }
+            }
         }
+    }
+
+    private func restoreInspectorWidth() {
+        guard needsInspectorWidthRestore, isInspectorPresented, !inspectorItem.isCollapsed,
+              let width = inspectorWidthBeforeCollapse else { return }
+        needsInspectorWidthRestore = false
+        splitView.layoutSubtreeIfNeeded()
+        let available = splitView.bounds.width - Self.detailMinimum - splitView.dividerThickness
+        guard available >= Self.inspectorMinimum else {
+            needsInspectorWidthRestore = true
+            return
+        }
+        let restored = min(max(width, Self.inspectorMinimum), min(available, Self.inspectorMaximum))
+        splitView.setPosition(splitView.bounds.width - restored - splitView.dividerThickness, ofDividerAt: 0)
     }
 
     /// Widens the window, if it has to be widened, for a pane that is about to arrive in it.

@@ -33,6 +33,12 @@ struct ComposerPrompt<Footer: View>: View {
     /// Which bucket of `PromptAttachmentStore` this prompt is filling: a session id in a
     /// conversation, a draft id in the create window.
     var attachmentKey: String
+    /// Which configuration directories the chat's CLI reads, which decides what `/` offers. Asked
+    /// rather than passed, because a chat's account can still change until its first launch.
+    var slashCommandHomes: @MainActor () async -> SlashCommandHomes = { SlashCommandCatalog.defaultHomes }
+    /// The agent the chat runs, which is what decides whose account `slashCommandHomes` answers
+    /// for. A closure cannot say it has changed, so this is what re-asks it.
+    var slashCommandAgent: AgentKind = .claudeCode
 
     /// The review comments riding with the next message, drawn as chips above the text the way
     /// the `/command` chip is. Only a conversation has any: the create window has no diff to have
@@ -59,6 +65,8 @@ struct ComposerPrompt<Footer: View>: View {
     /// before a workspace exists retain the chip's external-editor fallback.
     var onOpenCommand: (@MainActor (String) -> Void)?
     var isFloating = false
+    /// See `ComposerBox.accent`.
+    var accent: Color?
     /// The footer, handed what it can ask this view to write into the draft. Passed in rather than
     /// reached for, because everything an attachment and a quick prompt do lives here and the
     /// footer is only the buttons. See `ComposerPromptActions`.
@@ -69,8 +77,6 @@ struct ComposerPrompt<Footer: View>: View {
     /// The chip the pointer has settled on, which is the card that is up. Nil is the resting
     /// state, and so is a chip that has since been edited out of the draft.
     @State private var hoveredPath: String?
-    /// Whether a drag is currently over the box, so the border can say it will be taken.
-    @State private var isDropTarget = false
     /// How wide the box is, which is all the hover card is allowed to be.
     @State private var boxWidth: CGFloat = 0
     /// How far the box is from the top of the window it is in, which is all the room a card that
@@ -92,7 +98,7 @@ struct ComposerPrompt<Footer: View>: View {
     /// pane and everything in it is built again on the way back. This starts as an empty one so
     /// there is something to read on the pass before that task runs. See
     /// `SlashCommandCatalog.shared(for:)`.
-    @State private var slashCatalog = SlashCommandCatalog()
+    @State private var slashCatalog = SlashCommandCatalog(homes: SlashCommandHomes())
     /// Whether the pointer has settled on the command chip, which is what puts its card up.
     @State private var isCommandPreviewed = false
     @State private var fileMatches: [FileMatch] = []
@@ -169,21 +175,18 @@ struct ComposerPrompt<Footer: View>: View {
         }
         .composerBox(
             isFocused: $isFocused,
-            isDropTarget: isDropTarget,
-            isFloating: isFloating
+            dropHint: editor.dropHint,
+            isFloating: isFloating,
+            accent: accent
         )
         // The editor takes the drops that land on the text itself; this takes the ones that land
         // on the chips, the footer and the padding, which is most of the box.
-        // A drop on the chrome has no character under it, so it goes to the end of the draft,
-        // which is where the next word would have been typed.
         .composerDropDestination(
-            isTargeted: $isDropTarget,
-            onReceive: { sources in
-                attach(
-                    sources: sources,
-                    replacing: NSRange(location: (command.body as NSString).length, length: 0)
-                )
-            },
+            isTargeted: Binding(
+                get: { false },
+                set: { [hint = editor.dropHint] in hint.set(.box, $0) }
+            ),
+            onReceive: attachAtEnd(_:),
             onFailure: attachmentFailed
         )
         // Publish this from the shared prompt rather than individual screens. This keeps prose
@@ -241,22 +244,28 @@ struct ComposerPrompt<Footer: View>: View {
         // and then draw them under every session the window visited afterwards. See
         // `CentrePaneMeasure.soloPane`.
         .task(id: attachmentKey) {
+            TypeToComposer.register(editor, showing: attachmentKey)
+            editor.dropHint.sessionKey = attachmentKey
+            editor.dropEndpoint = ComposerDropEndpoint(attach: attachAtEnd(_:), fail: attachmentFailed)
             PromptAttachmentStore.shared.load(sessionID: attachmentKey)
             adoptAttachmentsKeptBesideTheDraft()
             applyCaptureDraft()
             applyCaptureAttachments()
         }
-        .task(id: mentionRoot) {
-            let catalog = SlashCommandCatalog.shared(for: mentionRoot)
-            slashCatalog = catalog
-            await catalog.load(workspacePath: mentionRoot)
-        }
+        .onDisappear { editor.cancelRoutedDrops() }
         // Opening the menu is the only moment a stale list can be seen, so it is the only moment
         // worth re-reading one. A skill written in another window while Bloom stayed open is in
-        // the list by the time the user has finished typing the slash.
-        .task(id: openMenu.kind == .slash) {
-            guard openMenu.kind == .slash else { return }
-            await slashCatalog.refreshIfStale(workspacePath: mentionRoot)
+        // the list by the time the user has finished typing the slash, and so is a project
+        // default account changed before this chat's first launch.
+        //
+        // One task, identified by the session as well as the menu, because this view outlives a
+        // session: the centre pane is reused across them, and a menu task keyed on the menu alone
+        // survived a switch and adopted the previous chat's list over the new one's.
+        .task(id: SlashCatalogTaskID(
+            root: mentionRoot, key: attachmentKey, agent: slashCommandAgent,
+            isMenuOpen: openMenu.kind == .slash
+        )) {
+            await adoptSlashCatalog(refreshing: openMenu.kind == .slash)
         }
         .task(id: openMenu.mention?.query) { await refreshFileMatches() }
         .onChange(of: text) { _, _ in menuIndex = 0 }
@@ -410,15 +419,15 @@ struct ComposerPrompt<Footer: View>: View {
     /// What the editor is actually editing: everything except the leading `/command`, which is
     /// drawn as a chip above instead. Writes go back through the split, so the literal text keeps
     /// its command however the prompt under it is edited.
-    private var promptBody: Binding<String> {
-        Binding {
-            SlashCommandDraft.parse(text).body
-        } set: { edited in
-            var draft = SlashCommandDraft.parse(text)
-            draft.body = edited
-            text = draft.text
-        }
-    }
+    ///
+    /// **A projection of `$text`, never a `Binding` built from closures.** The hosting view in
+    /// `ComposerDropContainer` can update once with the content it already had before the new
+    /// content reaches it. `$caret` is read afresh on that pass, and a closure over `text` answers
+    /// with the value from the pass that made it. In 1.42.0 the editor therefore saw the new caret
+    /// beside the old text, wrote the old text back over the character just typed, and that moved
+    /// the caret to the end of the draft. A projection is read afresh too, so the two agree.
+    /// `ComposerInputProbe` types and pastes in the middle of a draft to hold this.
+    private var promptBody: Binding<String> { $text.slashCommandBody }
 
     /// What the text alone asks for, before Escape gets a say.
     ///
@@ -494,6 +503,25 @@ struct ComposerPrompt<Footer: View>: View {
     }
 
     // MARK: - Completion
+
+    /// Points this composer at the shared list for its checkout and its chat's configuration
+    /// directories, and loads it if nobody has.
+    ///
+    /// The directories are asked for before anything is read. Loading the default ones first and
+    /// swapping would cost every chat under an agent account a second disk walk and a second Codex
+    /// process, and would show it the wrong commands in between.
+    private func adoptSlashCatalog(refreshing: Bool) async {
+        let root = mentionRoot
+        let homes = await slashCommandHomes()
+        guard !Task.isCancelled else { return }
+        let catalog = SlashCommandCatalog.shared(for: root, homes: homes)
+        if slashCatalog !== catalog { slashCatalog = catalog }
+        if refreshing {
+            await catalog.refreshIfStale(workspacePath: root)
+        } else {
+            await catalog.load(workspacePath: root)
+        }
+    }
 
     private func refreshFileMatches() async {
         guard let token = activeMenu.mention else {
@@ -650,6 +678,12 @@ struct ComposerPrompt<Footer: View>: View {
         return true
     }
 
+    /// A drop on the chrome has no character under it, so it goes to the end of the draft, which
+    /// is where the next word would have been typed.
+    private func attachAtEnd(_ sources: [AttachmentSource]) -> Bool {
+        attach(sources: sources, replacing: NSRange(location: (command.body as NSString).length, length: 0))
+    }
+
     private func add(_ sources: [AttachmentSource], replacing range: NSRange) async {
         let added = await PromptAttachmentStore.shared.add(
             sources,
@@ -723,4 +757,12 @@ struct ComposerPrompt<Footer: View>: View {
         // at the caret, over the selection if there is one.
         await add(panel.urls.map { .file($0) }, replacing: NSRange(location: caret, length: 0))
     }
+}
+
+/// What the slash list depends on besides the directories, which are asked for inside the task.
+private struct SlashCatalogTaskID: Hashable {
+    let root: String
+    let key: String
+    let agent: AgentKind
+    let isMenuOpen: Bool
 }

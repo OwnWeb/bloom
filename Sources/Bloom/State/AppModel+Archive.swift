@@ -1,3 +1,4 @@
+import Foundation
 import BloomCore
 
 /// Archiving a workspace, undoing that, reading what has been archived, and bringing one back.
@@ -14,6 +15,22 @@ import BloomCore
 /// one rule, asked here and never asked in reverse. `hideFromSidebar`, `stopHidingFromSidebar` and
 /// `forgetWorkspace` live in `AppModel.swift`, next to the properties they are the only writer
 /// of, and they are what this file reaches for instead of writing those lists itself.
+
+/// An archive that stopped on its script, with everything needed to run it again without the
+/// script. Carries the arguments rather than reading them back out of the model, for the reason
+/// `confirmArchive` gives: a dismissal clears whatever the model was holding.
+struct ScriptFailureRequest: Identifiable, Equatable {
+    let id = UUID()
+    let workspace: Workspace
+    let deleteBranch: Bool?
+    let force: Bool
+    let report: WorkspaceSafetyReport?
+    let hazards: ArchiveHazards
+    let failure: ArchiveScriptFailure
+    let reason: String?
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
+}
 
 extension AppModel {
 
@@ -96,6 +113,49 @@ extension AppModel {
         try? await store.compactDatabase()
     }
 
+    /// The age choices for removing archived images, each with what it would give back. Empty
+    /// when the store cannot be read, which hides the offer rather than showing zeros.
+    func archivedImageCleanupOptions() async -> [ArchivedImageCleanup.Option] {
+        guard let store, let weights = try? await store.archivedImageWeights() else { return [] }
+        return ArchivedImageCleanup.options(weights, now: Date())
+    }
+
+    /// Strips the images, then compacts, because stripped pages only go back to the disk then.
+    ///
+    /// In batches, each its own call into the store, so a transcript being read or an agent
+    /// writing gets a turn between them rather than waiting out the whole run. A failure stops
+    /// the run, skips the compaction and says so: the batches before it are already stripped,
+    /// and running again picks up where it stopped.
+    func removeArchivedImages(_ option: ArchivedImageCleanup.Option) async {
+        guard let store else { return }
+        defer { invalidateArchived() }
+        let batchSize = 50
+        var rewritten = 0
+        do {
+            let ids = try await store.archivedImageMessageIDs(archivedBefore: option.cutoff(now: Date()))
+            for start in stride(from: 0, to: ids.count, by: batchSize) {
+                let batch = Array(ids[start..<min(start + batchSize, ids.count)])
+                rewritten += try await store.stripImages(messageIDs: batch)
+            }
+        } catch {
+            alert = BloomAlert(
+                title: "Not every image was removed",
+                message: WorkspaceTrouble.complaint(about: error)
+            )
+            return
+        }
+        // A compaction rewrites the whole file, so it waits for something to give back.
+        guard rewritten > 0 else { return }
+        do {
+            try await store.compactDatabase()
+        } catch {
+            alert = BloomAlert(
+                title: "The images were removed, but the database was not compacted",
+                message: WorkspaceTrouble.complaint(about: error)
+            )
+        }
+    }
+
     /// Archives when there is nothing to lose, and asks first when there is.
     ///
     /// Nothing is torn down before the decision: a refused archive used to take the workspace's
@@ -125,7 +185,9 @@ extension AppModel {
         deleteBranch: Bool? = nil,
         alwaysConfirm: Bool = false,
         allowsConfirmation: Bool = true,
-        presentConfirmation: ((ArchiveRequest) -> Void)? = nil
+        presentConfirmation: ((ArchiveRequest) -> Void)? = nil,
+        confirmationSurvivesDeparture: Bool = false,
+        reason: String? = nil
     ) async -> WorkspaceArchiveOutcome {
         guard let manager, let repo = repo(for: workspace) else {
             Log.archive.error(
@@ -151,9 +213,10 @@ extension AppModel {
                 workspace: workspace, report: WorkspaceSafetyReport(),
                 deleteBranch: deleteBranch, hazards: hazards
             )
+            request.reason = reason
             request.isChecking = true
             offerArchiveConfirmation(request, present: presentConfirmation)
-            return .refused("Confirm this archive in Bloom.")
+            return .confirmationRequired("Confirm this archive in Bloom.")
         }
 
         let report: WorkspaceSafetyReport
@@ -173,14 +236,18 @@ extension AppModel {
                 path: workspace.path,
                 baseBranch: workspace.baseBranch
             )
-            let request = ArchiveRequest(
+            var request = ArchiveRequest(
                 workspace: workspace,
                 report: WorkspaceSafetyReport(),
                 deleteBranch: deleteBranch,
                 problem: "Bloom could not check this workspace for unsaved work. \(trouble.sentence)",
                 hazards: hazards
             )
-            if allowsConfirmation { offerArchiveConfirmation(request, present: presentConfirmation) }
+            request.reason = reason
+            if allowsConfirmation {
+                offerArchiveConfirmation(request, present: presentConfirmation)
+                return .confirmationRequired(archiveRefusal(request))
+            }
             return .refused(archiveRefusal(request))
         }
 
@@ -192,10 +259,14 @@ extension AppModel {
         )
 
         guard isSafe, !hazards.isAgentRunning, !alwaysConfirm else {
-            let request = ArchiveRequest(
+            var request = ArchiveRequest(
                 workspace: workspace, report: report, deleteBranch: deleteBranch, hazards: hazards
             )
-            if allowsConfirmation { offerArchiveConfirmation(request, present: presentConfirmation) }
+            request.reason = reason
+            if allowsConfirmation {
+                offerArchiveConfirmation(request, present: presentConfirmation)
+                return .confirmationRequired(archiveRefusal(request))
+            }
             return .refused(archiveRefusal(request))
         }
 
@@ -207,8 +278,35 @@ extension AppModel {
             report: report,
             hazards: hazards,
             allowsConfirmation: allowsConfirmation,
-            presentConfirmation: presentConfirmation
+            presentConfirmation: presentConfirmation,
+            confirmationSurvivesDeparture: confirmationSurvivesDeparture,
+            reason: reason
         )
+    }
+
+    /// A bridge review must not replace a question the owner has not answered. Check again in
+    /// the callback because another archive can offer a confirmation while Git is inspecting this one.
+    func archiveForBridge(
+        _ workspace: Workspace, review: Bool, requester: ArchiveRequester, reason: String? = nil
+    ) async -> WorkspaceArchiveOutcome {
+        var offeredConfirmation = false
+        let outcome = await archive(
+            workspace, deleteBranch: false, allowsConfirmation: review,
+            presentConfirmation: { [self] request in
+                if pendingArchive == nil {
+                    var request = request
+                    request.requester = requester
+                    pendingArchive = request
+                    offeredConfirmation = true
+                }
+            },
+            confirmationSurvivesDeparture: true,
+            reason: reason
+        )
+        if case .confirmationRequired = outcome, !offeredConfirmation {
+            return .refused("Another archive confirmation is open in Bloom. Answer it, then retry this archive.")
+        }
+        return outcome
     }
 
     /// Books an archive a workspace's own agent has asked for, to be run when its turn ends.
@@ -217,8 +315,10 @@ extension AppModel {
     /// is inside the worktree, and `performArchive` stops a workspace's agents before git touches
     /// a file, so archiving now would kill the turn that is waiting for this answer and leave the
     /// tool result going nowhere. See `WorkspaceArchiveTool` for the rest of that argument.
-    func bookArchiveForBridge(of workspace: Workspace, after sessionID: SessionID) -> WorkspaceArchiveOutcome {
-        bookArchive(of: workspace.id, after: sessionID)
+    func bookArchiveForBridge(
+        of workspace: Workspace, after sessionID: SessionID, review: Bool = false, reason: String? = nil
+    ) -> WorkspaceArchiveOutcome {
+        bookArchive(of: workspace.id, after: sessionID, review: review, reason: reason)
         Log.archive.info(
             "\(workspace.name, privacy: .public) is booked to be archived when its agent's turn ends"
         )
@@ -248,8 +348,11 @@ extension AppModel {
     func archiveIfRequested(
         _ workspace: Workspace, endedIn sessionID: SessionID, wasStopped: Bool = false
     ) async {
-        guard takeArchiveBooking(of: workspace.id, endedIn: sessionID) else { return }
-        guard let store else { return }
+        guard let booking = takeArchiveBooking(of: workspace.id, endedIn: sessionID) else { return }
+        guard let store else {
+            refuseBookedArchive(of: workspace, because: "Bloom had no database to check it against.")
+            return
+        }
 
         if wasStopped {
             Log.archive.notice(
@@ -265,30 +368,35 @@ extension AppModel {
         if let objection = await WorkspaceArchiveSafety.objection(
             to: workspace, excusing: nil, store: store
         ) {
-            Log.archive.notice(
-                "the booked archive of \(workspace.name, privacy: .public) was refused: \(objection, privacy: .public)"
-            )
-            notice = BloomNotice(
-                message: "\(workspace.name) asked to be archived when its agent finished, and it "
-                    + "was not. \(objection)"
-            )
+            refuseBookedArchive(of: workspace, because: objection)
             return
         }
 
-        // `deleteBranch: false` and `allowsConfirmation: false` are the same two arguments the
-        // owner's own client is archived under, and they are what keeps this from ever being more
-        // destructive than the tool's description promised: the branch is kept whatever the
-        // project's settings say, and a workspace with something at stake is refused rather than
-        // put behind a dialog nobody is sitting in front of.
-        switch await archive(workspace, deleteBranch: false, allowsConfirmation: false) {
-        case .archived, .requested:
+        let outcome = await archiveForBridge(
+            workspace, review: booking.review, requester: .ownAgent, reason: booking.reason
+        )
+        switch outcome {
+        case .archived, .requested, .confirmationRequired:
             break
         case .refused(let reason):
-            notice = BloomNotice(
-                message: "\(workspace.name) asked to be archived when its agent finished, and it "
-                    + "was not. \(reason)"
-            )
+            refuseBookedArchive(of: workspace, because: reason)
         }
+    }
+
+    /// Tells the owner a booked archive did not happen, and keeps saying it until they dismiss it.
+    ///
+    /// Waits for a dismissal because the agent promised the owner they would be told, and then its
+    /// turn ended: nobody is watching at that moment by construction, so a banner that faded after
+    /// a few seconds in the corner was a promise kept to an empty room. The workspace is still in
+    /// the sidebar with whatever objected still true of it, which is something to act on later.
+    private func refuseBookedArchive(of workspace: Workspace, because reason: String) {
+        Log.archive.notice(
+            "the booked archive of \(workspace.name, privacy: .public) was refused: \(reason, privacy: .public)"
+        )
+        notice = BloomNotice(
+            message: "\(workspace.name) asked to be archived when its agent finished, and it was not. \(reason)",
+            dismissal: .untilDismissed
+        )
     }
 
     /// GitHub's verdict on this workspace's branch, from whichever of the two places has already
@@ -335,7 +443,61 @@ extension AppModel {
             force: true,
             report: request.problem == nil && !request.isChecking ? request.report : nil,
             hazards: request.hazards,
-            presentConfirmation: presentConfirmation
+            presentConfirmation: presentConfirmation,
+            reason: request.reason
+        )
+    }
+
+    /// Offers the way out of a failed archive script, or says so in an alert where nobody is
+    /// sitting in front of a dialog (an archive an agent asked for).
+    private func reportScriptFailure(
+        _ error: WorkspaceError,
+        workspace: Workspace,
+        deleteBranch: Bool?,
+        force: Bool,
+        report: WorkspaceSafetyReport?,
+        hazards: ArchiveHazards,
+        allowsConfirmation: Bool,
+        reason: String?
+    ) -> WorkspaceArchiveOutcome {
+        guard let failure = ArchiveScriptFailure(error, workspaceName: workspace.name) else {
+            return .refused(error.readableMessage)
+        }
+        if allowsConfirmation {
+            pendingScriptFailure = ScriptFailureRequest(
+                workspace: workspace, deleteBranch: deleteBranch, force: force,
+                report: report, hazards: hazards, failure: failure, reason: reason
+            )
+        } else {
+            alert = BloomAlert(title: failure.title, message: failure.message)
+        }
+        return .refused("The archive script failed. Its worktree and branch were kept. Check Bloom's dialog for the script output.")
+    }
+
+    /// The owner has read the script's failure and archived without it. Takes the request as an
+    /// argument for the reason `confirmArchive` does.
+    func archiveAnyway(_ request: ScriptFailureRequest) async {
+        await rerunArchive(request, skipArchiveScript: true)
+    }
+
+    /// Runs the script again, for a failure that was the machine's rather than the script's, such
+    /// as Docker not running yet. A second failure raises the same dialog again.
+    func retryArchive(_ request: ScriptFailureRequest) async {
+        await rerunArchive(request, skipArchiveScript: false)
+    }
+
+    private func rerunArchive(_ request: ScriptFailureRequest, skipArchiveScript: Bool) async {
+        guard let repo = repo(for: request.workspace) else { return }
+        await performArchive(
+            request.workspace,
+            repo: repo,
+            deleteBranch: request.deleteBranch,
+            force: request.force,
+            report: request.report,
+            hazards: request.hazards,
+            skipArchiveScript: skipArchiveScript,
+            presentConfirmation: nil,
+            reason: request.reason
         )
     }
 
@@ -384,8 +546,11 @@ extension AppModel {
         force: Bool,
         report: WorkspaceSafetyReport?,
         hazards: ArchiveHazards,
+        skipArchiveScript: Bool = false,
         allowsConfirmation: Bool = true,
-        presentConfirmation: ((ArchiveRequest) -> Void)?
+        presentConfirmation: ((ArchiveRequest) -> Void)?,
+        confirmationSurvivesDeparture: Bool = false,
+        reason: String? = nil
     ) async -> WorkspaceArchiveOutcome {
         guard let manager else {
             Log.archive.error(
@@ -440,13 +605,17 @@ extension AppModel {
         let departure = ArchiveNavigation.destination(leaving: selection, archiving: workspace.id)
         if let departure { selection = departure }
 
+        var facts = archiveFacts(
+            of: workspace, in: repo, skipArchiveScript: skipArchiveScript, reason: reason
+        )
         do {
             try await manager.archive(
                 workspace: workspace,
                 repo: repo,
                 deleteBranch: deleteBranch,
                 force: force,
-                isPullRequestMerged: hazards.isPullRequestMerged
+                isPullRequestMerged: hazards.isPullRequestMerged,
+                skipArchiveScript: skipArchiveScript
             )
             // Asked again, and the same question, for a window that arrived back on this
             // workspace while git worked. Nothing in the app does that today, because the row is
@@ -472,41 +641,33 @@ extension AppModel {
             // A chat in another workspace that asked to hear when this one finished will not hear
             // it any other way now. See `WorkspaceDoneWatch`.
             await noteWorkspaceArchivedForWatchers(workspace.id)
+            facts.branchKept = await Git.branchExists(workspace.branch, in: repo.path)
+            facts.keptFolder = report?.preservedFolderPath
+            await record(.archived(facts), in: workspace.id)
             await offerUndo(of: workspace, repo: repo, report: report)
             if let path = report?.preservedFolderPath {
                 notice = BloomNotice(
-                    message: "\(workspace.name) was archived. Its folder at `\(path)` and its branch "
-                        + "were kept because Git no longer recognizes the folder as a worktree. "
-                        + "The archive script was skipped.",
+                    message: ArchiveRequest.preservedFolderNotice(for: workspace, path: path),
                     dismissal: .untilDismissed
                 )
             } else if let stopped = BackgroundWork.archived(workspace.name, stopping: stoppedCommands) {
                 notice = BloomNotice(message: stopped)
+            } else if let reason {
+                notice = BloomNotice(message: ArchiveReason.notice(workspace: workspace.name, reason: reason))
             }
             Log.archive.info("archived \(workspace.name, privacy: .public)")
             return .archived
         } catch let error as WorkspaceError {
             await undoOptimisticArchive(workspace)
             switch error {
-            case .archiveScriptFailed(let status, let output):
+            case .archiveScriptFailed, .archiveScriptIncomplete:
                 Log.archive.error(
-                    "the archive script for \(workspace.name, privacy: .public) exited \(status), so nothing was removed"
+                    "the archive script for \(workspace.name, privacy: .public) did not succeed, so nothing was removed"
                 )
-                // Worth its own wording: the manager stops before removing anything, so the user
-                // needs to hear that the worktree is still there rather than fear the worst. It
-                // does not claim the workspace is untouched, because the agent went first: see
-                // the teardown above.
-                //
-                // Titled without the workspace name. Names here are whole sentences, and a title
-                // built from one wraps to three lines of bold text that reads as the warning
-                // itself. The name goes in the message, which has room for it.
-                alert = BloomAlert(
-                    title: "The archive script failed",
-                    message: "\u{201C}\(workspace.name)\u{201D} is still here: its worktree and "
-                        + "its branch are untouched. Any agent it was running has been stopped.\n\n"
-                        + "The script exited with status \(status).\n\n"
-                        // The tail is where a script says why it gave up.
-                        + String(output.trimmingCharacters(in: .whitespacesAndNewlines).suffix(1_000))
+                return reportScriptFailure(
+                    error, workspace: workspace, deleteBranch: deleteBranch, force: force,
+                    report: report, hazards: hazards, allowsConfirmation: allowsConfirmation,
+                    reason: reason
                 )
             case .unsafeToArchive(let fresh):
                 Log.archive.notice(
@@ -519,12 +680,19 @@ extension AppModel {
                 // raises this one is drawn in that workspace's own inspector, and a confirmation
                 // handed to a view that went away with the selection is a question nobody is ever
                 // shown. The window's dialog is exactly where a refusal with no control to
-                // animate out of belongs, which is what `RootView` says it is for.
-                let request = ArchiveRequest(
+                // animate out of belongs, which is what `RootView` says it is for. Bridge review
+                // presenters belong to the app model, so they survive the departure and must still
+                // get the callback to avoid replacing another unanswered confirmation.
+                var request = ArchiveRequest(
                     workspace: workspace, report: fresh, deleteBranch: deleteBranch, hazards: hazards
                 )
+                request.reason = reason
                 if allowsConfirmation {
-                    offerArchiveConfirmation(request, present: departure == nil ? presentConfirmation : nil)
+                    offerArchiveConfirmation(
+                        request,
+                        present: departure == nil || confirmationSurvivesDeparture ? presentConfirmation : nil
+                    )
+                    return .confirmationRequired(archiveRefusal(request))
                 }
                 return .refused(archiveRefusal(request))
             default:
@@ -533,7 +701,6 @@ extension AppModel {
                 )
                 return .refused(await reportArchiveFailure(error, workspace: workspace))
             }
-            return .refused("The archive script failed. Its worktree and branch were kept. Check Bloom's alert for the script output.")
         } catch {
             await undoOptimisticArchive(workspace)
             Log.archive.error(
@@ -547,7 +714,7 @@ extension AppModel {
         if let problem = request.problem { return problem }
         let reasons = request.losses + request.notes
         guard !reasons.isEmpty else { return "Confirm this archive in Bloom." }
-        return "Archiving would discard \(reasons.joined(separator: "; ")). Resolve this or review it in Bloom."
+        return "Archiving would discard \(reasons.joined(separator: "; "))."
     }
 
     /// Diagnosed rather than reported, for both of the archive's catches.
@@ -647,16 +814,52 @@ extension AppModel {
     ///
     /// The one entry point for "show me this workspace" from outside the window: the menu bar
     /// item, the Services item, a deep link and the capture harness all arrive here through
-    /// `OpenWorkspaceNotification`. It used to set `.workspace(id)` whatever the id was, and an
-    /// id that had since been archived resolved to no workspace at all, so the window quietly fell
+    /// `OpenWorkspaceNotification` or the URL handler. It used to set `.workspace(id)` whatever
+    /// the id was, and an id that had since been archived resolved to no workspace, so the window fell
     /// back to Home. Now an archived id opens the reader instead of nothing.
-    func open(workspaceID id: WorkspaceID) async {
-        if workspaces.contains(where: { $0.id == id }) {
-            selection = .workspace(id)
+    func open(workspaceID id: WorkspaceID, chatID: SessionID? = nil) async {
+        let workspace: Workspace
+        if let live = workspaces.first(where: { $0.id == id }) {
+            workspace = live
+        } else if let archived = await archivedWorkspaces().first(where: { $0.id == id }) {
+            workspace = archived
+        } else {
+            alert = BloomAlert(
+                title: "Workspace not found",
+                message: "No workspace with that ID: \(id). It may have been deleted or belong to another copy of Bloom."
+            )
             return
         }
-        guard let archived = await archivedWorkspaces().first(where: { $0.id == id }) else { return }
-        openArchived(archived)
+
+        let model = model(for: workspace)
+        if let chatID {
+            // Read only this workspace's open chats. A global session lookup could select a chat
+            // from another worktree, and setting activeSessionID alone misses chats in split tabs.
+            await model.reloadSessions()
+            if TabSet.tabbable(model.sessions).contains(chatID) {
+                if workspace.state == .active {
+                    let tabs = WorkspaceTabsStore.shared
+                    tabs.reveal(.chat(chatID), in: model, focusing: true)
+                    // The chat can also be the root of a split whose other pane held focus.
+                    if let tab = tabs.selectedTab(in: model),
+                       let pane = tabs.layout(of: tab).panes.first(where: { tabs.content(of: $0, in: tab) == .chat(chatID) }) {
+                        tabs.focus(pane, in: tab, of: model)
+                    }
+                } else {
+                    model.activeSessionID = chatID
+                }
+            } else {
+                alert = BloomAlert(
+                    title: "Chat not found",
+                    message: "No open chat with ID \(chatID) in \(workspace.name). The workspace has been opened instead."
+                )
+            }
+        }
+        if workspace.state == .active {
+            selection = .workspace(id)
+        } else {
+            openArchived(workspace)
+        }
     }
 
     /// Where this workspace's branch still is. See `RestoreSource`.
@@ -666,6 +869,16 @@ extension AppModel {
     func restoreSource(for workspace: Workspace) async -> RestoreSource? {
         guard let manager, let repo = repo(for: workspace) else { return nil }
         return await manager.restoreSource(workspace: workspace, repo: repo)
+    }
+
+    /// A restored worktree is a fresh checkout, so whatever the setup script installed is gone.
+    /// Pressing Restore is the same consent creating a workspace gives to the script.
+    ///
+    /// The settings are read first because `runSetupAgain` offers nothing until a model has them.
+    private func runSetupAfterRestore(_ workspace: Workspace) async {
+        let restored = model(for: workspace)
+        await restored.reloadSettings()
+        restored.runSetupAgain()
     }
 
     /// Rebuilds the worktree and puts the workspace back in the sidebar.
@@ -678,27 +891,59 @@ extension AppModel {
     /// a worktree from a menu item, with no safety report in front of it, which is the one thing
     /// this app is careful never to do.
     func restore(_ workspace: Workspace) async {
-        guard let manager else { return }
-        guard let repo = repo(for: workspace) else {
-            alert = BloomAlert(
-                title: "Could not bring \(workspace.name) back",
-                message: "Its project is no longer in Bloom, so there is no repository to cut a "
-                    + "worktree from. Add the project again and try once more."
-            )
-            return
+        switch await restoreWorkspaceForBridge(workspace) {
+        case .restored:
+            selection = .workspace(workspace.id)
+        case .refused(let reason):
+            alert = BloomAlert(title: "Could not bring \(workspace.name) back", message: reason)
         }
-        guard !restoring.contains(workspace.id) else { return }
+    }
 
+    /// The bridge and Restore button share the rebuild. An MCP call must not move the window
+    /// away from what the owner is reading, so only the button's caller selects the result.
+    func restoreWorkspaceForBridge(_ workspace: Workspace) async -> WorkspaceRestoreToolOutcome {
+        guard let manager, let store else {
+            return .refused("Bloom is still starting up. Try again in a moment.")
+        }
+        guard !restoring.contains(workspace.id) else {
+            return .refused("This workspace is already being restored. Check workspace_list shortly.")
+        }
         restoring.insert(workspace.id)
         defer { restoring.remove(workspace.id) }
 
+        let current: Workspace
         do {
-            let outcome = try await manager.restore(workspace: workspace, repo: repo)
+            guard let found = try await store.workspace(id: workspace.id) else {
+                return .refused("This workspace is no longer in Bloom. Refresh workspace_list.")
+            }
+            current = found
+        } catch {
+            return .refused("Bloom could not read this workspace. Try again shortly.")
+        }
+        guard current.state == .archived else {
+            return .refused("This workspace is active already. Refresh workspace_list.")
+        }
+        guard let repo = repo(for: current) else {
+            return .refused("Its project is no longer in Bloom, so there is no repository to cut a "
+                + "worktree from. Add the project again and try once more.")
+        }
+
+        do {
+            let outcome = try await manager.restore(workspace: current, repo: repo)
             // The other half of the pair: this workspace has left the archived list.
             invalidateArchived()
+            // `.pending` is what a rebuilt worktree with a setup script to run is filed as.
+            let setupRuns = outcome.workspace.setupState == .pending
+            await record(
+                .restored(
+                    setupRuns: setupRuns,
+                    relocatedTo: outcome.relocatedFrom == nil ? nil : outcome.workspace.path
+                ),
+                in: workspace.id
+            )
             await reload()
-            selection = .workspace(outcome.workspace.id)
             Log.archive.info("restored \(workspace.name, privacy: .public)")
+            if setupRuns { await runSetupAfterRestore(outcome.workspace) }
 
             if let from = outcome.relocatedFrom {
                 // The one notice that waits. Everything else here is news about something
@@ -711,6 +956,7 @@ extension AppModel {
                     dismissal: .untilDismissed
                 )
             }
+            return .restored(path: outcome.workspace.path, relocatedFrom: outcome.relocatedFrom)
         } catch {
             Log.archive.error(
                 "could not restore \(workspace.name, privacy: .public): \(error.readableMessage, privacy: .public)"
@@ -726,10 +972,7 @@ extension AppModel {
                 project: repo.name,
                 projectPath: repo.path
             )
-            alert = BloomAlert(
-                title: "Could not bring \(workspace.name) back",
-                message: trouble.sentence
-            )
+            return .refused(trouble.sentence)
         }
     }
 }

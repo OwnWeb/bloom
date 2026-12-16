@@ -351,9 +351,11 @@ public final class BridgeServer: Sendable {
             // retirement must also revoke clients that were already connected.
             guard let identity = registry.identity(forToken: hello.token) else { break }
             let dispatch = BridgeDispatch(store: store, identity: identity, toolbox: toolbox)
-            if let reply = await dispatch.respond(to: line) {
-                connection.writeLine(reply)
+            let request = MCPRequest.decode(line)?.replyID
+            let reply = await BridgeCall.$isWanted.withValue({ connection.isWaiting(for: request) }) {
+                await dispatch.respond(to: line)
             }
+            if let reply { connection.writeLine(reply) }
         }
         connection.close()
     }
@@ -407,7 +409,17 @@ public final class BridgeServer: Sendable {
               let directory = ProcessWorkingDirectory.of(pid),
               let workspaces = try? await store.workspaces()
         else { return nil }
-        return BridgeOwnerPlacement.refusal(workingDirectory: directory, workspaces: workspaces)
+        var descends: Bool?
+        if BridgeOwnerPlacement.needsLineage(workingDirectory: directory, workspaces: workspaces) {
+            descends = await ProcessTable.current()?.descends(
+                pid,
+                fromApp: ProcessInfo.processInfo.processIdentifier,
+                tmuxSocket: TmuxSessions.socketName(databasePath: store.path)
+            )
+        }
+        return BridgeOwnerPlacement.refusal(
+            workingDirectory: directory, workspaces: workspaces, descendsFromBloom: descends
+        )
     }
 
     private func refuse(_ problem: String, on connection: UnixSocketConnection) {

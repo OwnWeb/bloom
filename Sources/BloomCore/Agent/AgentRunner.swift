@@ -1,43 +1,6 @@
 import Foundation
 import Synchronization
 
-// MARK: - Process seam
-
-/// What `AgentRunner` needs from a subprocess. `StreamingProcess` is the only production
-/// implementation. It is a protocol so tests can drive the runner without launching the real
-/// `claude` binary, which would need a network, an account, and money.
-public protocol AgentProcessing: Sendable {
-    var lines: AsyncThrowingStream<String, Error> { get }
-    var errorLines: AsyncStream<String> { get }
-    var isRunning: Bool { get }
-    var exitStatus: Int32 { get async }
-
-    func writeLine(_ text: String)
-    func closeStdin()
-    func terminate()
-    func kill()
-}
-
-extension StreamingProcess: AgentProcessing {}
-
-/// Everything needed to spawn the agent, as a value, so argv can be asserted on without a process
-/// ever existing.
-public struct AgentLaunch: Sendable, Hashable {
-    public let executable: String
-    public let arguments: [String]
-    public let cwd: String
-    public let environment: [String: String]
-
-    public init(executable: String, arguments: [String], cwd: String, environment: [String: String]) {
-        self.executable = executable
-        self.arguments = arguments
-        self.cwd = cwd
-        self.environment = environment
-    }
-}
-
-// MARK: - AgentRunner
-
 /// Supervises one `claude` process for one Bloom session.
 ///
 /// The process is long lived: stdin stays open so a follow-up turn is just one more line, and the
@@ -96,6 +59,8 @@ public actor AgentRunner {
     /// `session.<id>.outputStyle`. Nil rather than the word `default`, so "nothing chosen" and
     /// "chosen and then cleared" cannot drift apart on the way to argv.
     private var outputStyle: String?
+    /// The chat's advisor over the app-wide one, re-read at the top of every turn like the two above.
+    private var advisor = AdvisorLaunch.consult(.inherit)
     private var awaitingSideContextAcknowledgement = false
     /// Questions this process is currently blocked on, newest last.
     ///
@@ -104,6 +69,7 @@ public actor AgentRunner {
     /// which is the one moment the actor is least available and the one moment a pending ask
     /// absolutely has to be answered.
     private let pending = PendingAsks()
+    private let contextAsks = ContextBreakdownAsks()
 
     /// What this project has already approved, and the one place either runner asks it.
     /// See `SessionGrants`, which this and `CodexRunner` used to hold four copies of between them.
@@ -147,6 +113,7 @@ public actor AgentRunner {
     /// stderr only ever surfaces when the process dies without a `result`, so a short tail is all
     /// that is worth holding.
     private static let stderrTailLimit = 40
+    private let accountHome: String?
 
     /// - Parameter shutdownBudget: how long a turn waits for a cancelled process to die before it
     ///   refuses. Five seconds covers SIGTERM, the three second grace period and the SIGKILL
@@ -160,6 +127,7 @@ public actor AgentRunner {
         session: Session,
         store: Store,
         mcpConfigPath: String? = nil,
+        accountHome: String? = nil,
         shutdownBudget: Duration = .seconds(5),
         makeProcess: @escaping @Sendable (AgentLaunch) -> any AgentProcessing = AgentRunner.spawn
     ) {
@@ -168,6 +136,7 @@ public actor AgentRunner {
         self.session = session
         self.store = store
         self.mcpConfigPath = mcpConfigPath
+        self.accountHome = accountHome
         self.shutdownBudget = shutdownBudget
         self.makeProcess = makeProcess
         self.grants = SessionGrants(store: store, workspaceID: session.workspaceID)
@@ -237,7 +206,9 @@ public actor AgentRunner {
         resume: String?,
         isFastMode: Bool = false,
         outputStyle: String? = nil,
-        mcpConfigPath: String? = nil
+        mcpConfigPath: String? = nil,
+        resumeAt: String? = nil,
+        advisor: AdvisorLaunch = .consult(.inherit)
     ) -> [String] {
         var arguments = [
             "-p",
@@ -285,7 +256,7 @@ public actor AgentRunner {
         // word "default": sending it would state a setting, and a stated setting outranks one the
         // repository put in its own `.claude/settings.json`. Leaving the picker alone must not
         // quietly switch off a style the project set for itself.
-        if let settings = settingsJSON(outputStyle: outputStyle) {
+        if let settings = settingsJSON(outputStyle: outputStyle, advisor: advisor) {
             arguments += ["--settings", settings]
         }
         if let mcpConfigPath, !mcpConfigPath.isEmpty {
@@ -293,9 +264,11 @@ public actor AgentRunner {
         }
         if let resume, !resume.isEmpty {
             arguments += ["--resume", resume]
-        }
-        if session.workspaceID == nil {
-            arguments += ["--append-system-prompt", AskConversation.instructions]
+            // A rewind's resume point, as a fork so the conversation that was rewound
+            // stays whole on disk. See `ClaudeRewind`.
+            if let resumeAt, !resumeAt.isEmpty {
+                arguments += ["--resume-session-at", resumeAt, "--fork-session"]
+            }
         }
         return arguments
     }
@@ -306,10 +279,19 @@ public actor AgentRunner {
     /// created and a name holding a quote would otherwise produce a string the CLI reads as a
     /// path. Serialisation cannot fail for a dictionary of two strings, but the failure is handled
     /// as "send nothing" anyway: a turn that runs unstyled is better than one that does not run.
-    public static func settingsJSON(outputStyle: String?) -> String? {
-        guard let outputStyle, !OutputStyle.isDefault(outputStyle) else { return nil }
-        let object = ["outputStyle": outputStyle.trimmingCharacters(in: .whitespacesAndNewlines)]
-        guard let data = try? JSONSerialization.data(withJSONObject: object) else { return nil }
+    ///
+    /// The advisor rides in the same object, for the reason `argv` gives: one `--settings` only.
+    public static func settingsJSON(outputStyle: String?, advisor: AdvisorLaunch = .consult(.inherit)) -> String? {
+        var object: [String: String] = [:]
+        if let outputStyle, !OutputStyle.isDefault(outputStyle) {
+            object["outputStyle"] = outputStyle.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let advisorModel = advisor.settingValue {
+            object["advisorModel"] = advisorModel
+        }
+        guard !object.isEmpty,
+              let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        else { return nil }
         return String(decoding: data, as: UTF8.self)
     }
 
@@ -323,11 +305,45 @@ public actor AgentRunner {
                 resume: session.agentSessionID,
                 isFastMode: isFastMode,
                 outputStyle: outputStyle,
-                mcpConfigPath: mcpConfigPath
+                mcpConfigPath: mcpConfigPath,
+                resumeAt: rewindResumeAt,
+                advisor: advisor
             ),
             cwd: workspacePath,
-            environment: Shell.environment()
+            environment: advisor.applying(to: AgentAccountEnvironment.applying(
+                kind: .claudeCode, home: accountHome, to: Shell.environment()
+            ).merging([ClaudeRewind.checkpointingVariable: "1"]) { _, rewind in rewind })
         )
+    }
+
+    // MARK: Rewind
+
+    /// A rewind's resume point, read before each start from the setting `ClaudeRewind.settingKey`
+    /// names, and cleared once the forked conversation has announced its new id.
+    private var rewindResumeAt: String?
+
+    private func refreshRewindPoint() async {
+        rewindResumeAt = try? await store.setting(ClaudeRewind.settingKey(session.id))
+    }
+
+    /// Puts back the files Claude's tools changed since the message `uuid` was sent. A one-off
+    /// call on the same executable, account and environment the chat runs with, so it reads the
+    /// same session store. Throws with what the CLI said when it did not restore anything.
+    public func rewindFiles(to uuid: String) async throws {
+        guard let agentSessionID = session.agentSessionID else { throw ClaudeRewindError.noConversation }
+        await refreshExecutable()
+        let launch = launch()
+        let result = try await Shell.run(
+            launch.executable,
+            ClaudeRewind.fileRewindArguments(session: agentSessionID, to: uuid),
+            cwd: launch.cwd,
+            environment: launch.environment,
+            timeout: .seconds(60)
+        )
+        let output = result.stdout + result.stderr
+        guard result.status == 0, ClaudeRewind.fileRewindSucceeded(output) else {
+            throw ClaudeRewindError.filesNotRewound(output.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
     }
 
     // MARK: State
@@ -383,6 +399,22 @@ public actor AgentRunner {
         try await send(text, recording: recording, deliveryID: nil, interactionMode: nil)
     }
 
+    /// Nil when no process is running: starting one only to count it would cost a launch.
+    public func contextBreakdown() async -> ContextBreakdown? {
+        guard let process = handle.current else { return nil }
+        let id = "bloom-context-\(UUID().uuidString)"
+        let asks = contextAsks
+        return await withCheckedContinuation { continuation in
+            asks.add(id, continuation)
+            process.writeLine(ContextBreakdown.request(id: id))
+            Task {
+                // A cap on a CLI that never answers, not a measurement: it answers in milliseconds.
+                try? await Task.sleep(for: .seconds(30))
+                asks.giveUp(id)
+            }
+        }
+    }
+
     public func evictIfIdle(for duration: Duration) async -> Bool {
         guard !wasEvicted, sendsInFlight == 0, !session.state.isMidTurn,
               session.agentSessionID != nil, pending.isEmpty, !sink.hasBackgroundWork else { return false }
@@ -426,12 +458,17 @@ public actor AgentRunner {
         awaitingSideContextAcknowledgement = prompt != text
         await refreshFastMode()
         await refreshOutputStyle()
+        await refreshAdvisor()
         await refreshExecutable()
+        await refreshRewindPoint()
         try await waitForCancelledRunToExit()
         start()
 
-        let line = try Self.encodeTurn(text)
-        let outgoing = try Self.encodeTurn(prompt)
+        // The id Claude Code keeps this message under, which is what a later file rewind
+        // names. A delivery's own id, so the row the queue wrote carries the same one.
+        let uuid = ClaudeRewind.turnUUID(for: deliveryID)
+        let line = try Self.encodeTurn(text, uuid: uuid)
+        let outgoing = try Self.encodeTurn(prompt, uuid: uuid)
         let generation = handle.generation
         guard let process = handle.current else { throw DeliveryDispatchError.processUnavailable }
         if let deliveryID { try await store.beginDeliveryDispatch(id: deliveryID) }
@@ -473,15 +510,19 @@ public actor AgentRunner {
         outputStyle = OutputStyle.isDefault(stored) ? nil : stored
     }
 
+    private func refreshAdvisor() async {
+        advisor = await ChatAdvisor.launch(sessionID: session.id, in: store)
+    }
+
     private func refreshExecutable() async {
         let stored = try? await store.setting(AgentCatalog.executablePathSettingKey(.claudeCode))
         configuredExecutable = AgentCatalog.executable(for: .claudeCode, override: stored)
     }
 
-    static func encodeTurn(_ text: String) throws -> String {
+    static func encodeTurn(_ text: String, uuid: String? = nil) throws -> String {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes]
-        return String(decoding: try encoder.encode(UserTurn(text: text)), as: UTF8.self)
+        return String(decoding: try encoder.encode(UserTurn(text: text, uuid: uuid)), as: UTF8.self)
     }
 
     /// A cancelled process is still dying for up to three seconds, because SIGTERM comes first and
@@ -553,6 +594,7 @@ public actor AgentRunner {
         do {
             for try await line in lines {
                 guard let event = AgentEvent.decode(line: line) else { continue }
+                if case .unknown(let raw) = event, contextAsks.answer(raw) { continue }
                 // A stray result does not count as the turn having reported itself. Letting it
                 // would mean a process that printed one and then died on a non-zero status
                 // exited without `finish` ever drawing the error row that says so.
@@ -563,6 +605,7 @@ public actor AgentRunner {
             appendStderr("\(error)")
         }
 
+        contextAsks.giveUpAll()
         let status = await process.exitStatus
         await finish(status: status, sawResult: sawResult, generation: generation)
     }
@@ -654,6 +697,12 @@ public actor AgentRunner {
                     $0.updatedAt = Date()
                 }
                 moved = true
+                // The fork a rewind asked for has started, so later launches resume it
+                // whole. See `ClaudeRewind`.
+                if rewindResumeAt != nil {
+                    rewindResumeAt = nil
+                    try? await store.setSetting(ClaudeRewind.settingKey(session.id), nil)
+                }
             }
             if moved { await save(session) }
 
@@ -1163,15 +1212,32 @@ public actor AgentRunner {
 
         let type = "user"
         let message: Body
+        /// Omitted when nil, so a line without one is byte for byte what it always was.
+        let uuid: String?
 
-        init(text: String) {
+        init(text: String, uuid: String? = nil) {
             message = Body(content: [Block(text: text)])
+            self.uuid = uuid
         }
     }
 
 }
 
 // MARK: - Errors
+
+/// Why a Claude rewind could not restore files. See `ClaudeRewind`.
+public enum ClaudeRewindError: Error, LocalizedError, Equatable, Sendable {
+    case noConversation
+    case filesNotRewound(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .noConversation: "This chat has no Claude conversation to rewind yet."
+        case .filesNotRewound(let said):
+            said.isEmpty ? "Claude Code did not restore the files." : "Claude Code did not restore the files: \(said)"
+        }
+    }
+}
 
 public enum AgentRunnerError: Error, Equatable, CustomStringConvertible, Sendable {
     /// A turn was sent while the previous, cancelled process was still shutting down.

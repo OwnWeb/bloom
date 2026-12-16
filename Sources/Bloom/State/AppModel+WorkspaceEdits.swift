@@ -1,7 +1,7 @@
 import BloomCore
 
 /// The small changes a person makes to a workspace that is already there: its name, its pin, its
-/// colour, and whether it is showing as unread.
+/// colour, whether it is showing as unread, whether it is on hold, and the branch it targets.
 ///
 /// One subject, and the thing they share is the rule that makes them safe. Every one of these
 /// goes through `Store.update(workspaceID:)` rather than `upsert`, because a workspace row has a
@@ -60,8 +60,7 @@ extension AppModel {
     /// the workspace id, so it fires when the window ARRIVES on a workspace and not again while it
     /// sits there. The row goes heavy under the pointer, the badge counts it, and it is still
     /// there when you come back. `TranscriptModel.markAllRead` is a different mark on a different
-    /// row (`Session.lastReadSeq`, which is where the transcript reopens) and it does not touch
-    /// this one.
+    /// row (`Session.lastReadSeq`) and it does not touch this one.
     ///
     /// The one thing that does clear it is a turn FINISHING in that workspace while you are still
     /// looking at it, because `TranscriptModel.notifyFinished` writes `unread` either way. That is
@@ -80,6 +79,33 @@ extension AppModel {
         _ = try? await store.update(workspaceID: workspace.id) { $0.unread = unread }
     }
 
+    /// Sending a message clears it too, in `Store.enqueueDelivery`.
+    func setOnHold(_ workspace: Workspace, _ onHold: Bool) async {
+        guard let store else { return }
+        _ = try? await store.update(workspaceID: workspace.id) { $0.onHold = onHold }
+    }
+
+    /// Called from the reload that publishes the mark, so every writer of it is covered.
+    func releaseIdleAgents(of held: [WorkspaceID]) {
+        for id in held {
+            guard let model = existingModel(for: id) else { continue }
+            Task { await model.releaseIdleAgents() }
+        }
+    }
+
+    /// Carries out a hold the workspace's own agent asked for, now that its turn has ended.
+    ///
+    /// Asked again, because a crew member or a queued message can have arrived since. Only the
+    /// chat whose turn has just ended is excused. Dropped when the owner pressed Stop: they have
+    /// just stepped in.
+    func holdIfRequested(_ workspace: Workspace, endedIn sessionID: SessionID, wasStopped: Bool) async {
+        guard takeHoldBooking(of: workspace.id, endedIn: sessionID), !wasStopped, let store,
+              workspaces.contains(where: { $0.id == workspace.id }) else { return }
+        let objection = await WorkspaceHoldSafety.objection(to: workspace, excusing: sessionID, store: store)
+        guard objection == nil else { return }
+        await setOnHold(workspace, true)
+    }
+
     /// The colour on a workspace row, or nil to take it off.
     ///
     /// Stored as the hex rather than as a position in `WorkspaceColour.all`, so reordering that
@@ -87,5 +113,54 @@ extension AppModel {
     func setColour(_ workspace: Workspace, to hex: String?) async {
         guard let store else { return }
         _ = try? await store.update(workspaceID: workspace.id) { $0.colour = hex }
+    }
+
+    /// The branch the Changes tab, the diff stat and Create PR measure from.
+    func changeBaseBranch(of workspace: Workspace, to base: String) async {
+        guard base != workspace.baseBranch else { return }
+        let request = baseBranchChanges.begin(for: workspace.id)
+        let available = await BaseBranchChange.load(
+            repoPath: workspace.path, excluding: workspace.branch, baseBranch: workspace.baseBranch
+        )
+        guard baseBranchChanges.isCurrent(request) else { return }
+        if let refusal = BaseBranchChange.refusal(of: base, branch: workspace.branch, available: available) {
+            alert = BloomAlert(title: "Could not change the target branch", message: refusal)
+            return
+        }
+        await baseBranchChanges.write(request) {
+            do {
+                try await self.writeBaseBranch(base, of: workspace)
+            } catch {
+                self.alert = BloomAlert(title: "Could not change the target branch", message: error.readableMessage)
+            }
+        }
+    }
+
+    /// An open pull request's target, taken without a word: it arrives from a poll, not a press.
+    func adoptPullRequestBase(
+        _ pullRequest: PullRequest?, for workspace: Workspace,
+        isCurrent: @MainActor @escaping () -> Bool
+    ) async {
+        guard isCurrent(), BaseBranchChange.adopted(from: pullRequest, by: workspace) != nil else { return }
+        let request = baseBranchChanges.begin(for: workspace.id)
+        guard let base = await BaseBranchChange.adoptable(from: pullRequest, by: workspace),
+              isCurrent() else { return }
+        await baseBranchChanges.write(request, isCurrent: isCurrent) {
+            try? await self.writeBaseBranch(base, of: workspace)
+        }
+    }
+
+    private func writeBaseBranch(_ base: String, of workspace: Workspace) async throws {
+        guard let store else { return }
+        try await BaseBranchChange.record(base, for: workspace)
+        guard let updated = try await store.update(workspaceID: workspace.id, { $0.baseBranch = base }) else {
+            return
+        }
+        // Handed over now rather than by the store feed, which may land after this refresh reads
+        // the base. The other readers take the row as they use it.
+        guard let model = workspaceModels[workspace.id] else { return }
+        model.workspace = updated
+        await model.refreshChanges()
+        await manager?.refreshDiffStat(workspace: updated)
     }
 }

@@ -63,6 +63,17 @@ enum BrowserTab {
         }
     }
 
+    /// Splits the focused pane of the current tab for a link opened outside a workspace pane.
+    static func splitFocused(_ url: URL, in model: WorkspaceModel) {
+        guard canOpen(url) else { return }
+        let tabs = WorkspaceTabsStore.shared
+        guard let tab = tabs.selectedTab(in: model) else {
+            openWindow(url, in: model)
+            return
+        }
+        split(url, in: model, pane: tabs.focusedPane(of: tab), axis: .horizontal)
+    }
+
     /// Opens an address in the workspace's browser tab, in front.
     ///
     /// **In front, because the reader asked for it by name.** Every other route into this column
@@ -88,10 +99,28 @@ enum BrowserTab {
     /// have is `BrowserPopups`, which has already answered by the time this is called.
     static func openWindow(_ url: URL, in model: WorkspaceModel) {
         guard canOpen(url) else { return }
+        addInFront(url, in: model)
+    }
+
+    /// A tab 1Password's extension asked for, in front, with its session made now rather than on
+    /// the pane's next update, because the extension is waiting on it. `openWindow` above refuses
+    /// the extension's own pages, which is right for a page and wrong here, so this is its own
+    /// door with its own, narrower, rule.
+    static func openExtensionTab(_ url: URL, in model: WorkspaceModel) -> BrowserSession? {
+        guard BrowserPasswordManager.mayOpenTab(url) else { return nil }
+        let tab = addInFront(url, in: model)
+        return CenterTabStore.shared.browser(for: tab, root: model.workspace.path)
+    }
+
+    /// A new browser tab on `url`, in front. The two doors above differ only in which addresses
+    /// they let through, and this is everything they share, so they cannot drift apart.
+    @discardableResult
+    private static func addInFront(_ url: URL, in model: WorkspaceModel) -> CenterTab {
         let tab = CenterTabStore.shared.add(
             kind: .browser, workspaceID: model.workspace.id, url: url.absoluteString
         )
         WorkspaceTabsStore.shared.reveal(.tool(tab.id), in: model)
+        return tab
     }
 
     static func open(_ url: URL, in model: WorkspaceModel) {

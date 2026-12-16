@@ -14,6 +14,8 @@ struct ComposerFooterView: View, Equatable {
     /// anything about the window. Absent rather than zero: a gauge reading 0% would be a claim.
     /// Always nil in the create window, where there is not yet anything to report.
     var context: ContextWindowUsage?
+    /// Compared through `actionIdentity`, like the other callbacks.
+    var loadContextBreakdown: (@MainActor () async -> ContextBreakdown?)?
     /// Whether a turn is running, which is what decides whether Stop is drawn.
     var isRunning: Bool = false
     /// Whether Send would queue the message rather than hand it over. Not the same question as
@@ -67,6 +69,8 @@ struct ComposerFooterView: View, Equatable {
     var showsAgentControls: Bool = true
     var usesCLIChat: Binding<Bool>?
     var supportsCLIChat: Bool = true
+    /// Nil where Auto is not offered. See `ComposerSettingsPicker.autoModel`.
+    var autoModel: Binding<Bool>?
     /// Identifies the owner of the callbacks when the row is compared across parent updates.
     var actionIdentity: ObjectIdentifier?
 
@@ -89,6 +93,7 @@ struct ComposerFooterView: View, Equatable {
             && lhs.showsAgentControls == rhs.showsAgentControls
             && (lhs.usesCLIChat != nil) == (rhs.usesCLIChat != nil)
             && lhs.supportsCLIChat == rhs.supportsCLIChat
+            && lhs.autoModel?.wrappedValue == rhs.autoModel?.wrappedValue
             && lhs.actionIdentity == rhs.actionIdentity
     }
 
@@ -192,7 +197,7 @@ struct ComposerFooterView: View, Equatable {
             arrowEdge: .top
         ) {
             if let context {
-                ContextWindowDetail(usage: context)
+                ContextWindowDetail(usage: context, loadBreakdown: loadContextBreakdown)
                     .environment(\.fontScale, 1)
             }
         }
@@ -288,7 +293,9 @@ struct ComposerFooterView: View, Equatable {
                     onOutputStyle: { id in edit { $0.outputStyle = id } },
                     onPermissionMode: selectPermissionMode,
                     onContextWindow: { tokens in edit { $0.codexContextWindow = tokens } },
-                    onInteractionMode: { mode in edit { $0.interactionMode = mode } }
+                    onInteractionMode: { mode in edit { $0.interactionMode = mode } },
+                    onAdvisor: { advisor in edit { $0.advisor = advisor } },
+                    autoModel: autoModel
                 )
 
                 ComposerFastModeToggle(

@@ -45,21 +45,41 @@ extension AppModel {
             guard let self else { return .refused("Bloom is still starting up.") }
             return await self.driveTerminalForBridge(command, in: workspaceID)
         }
+        let mailClient: @Sendable () async -> MailpitClient? = {
+            await MainActor.run { Mailbox.shared.mailReadClient }
+        }
 
         return BridgeToolbox(handlers: BridgeToolbox.standard.handlers + [
-            WorkspaceStartTool { [weak self] order, project, identity, origin in
-                guard let self else { throw AppNotReady.stillStartingUp }
-                return try await self.startWorkspaceForBridge(
-                    order, in: project, from: identity, origin: origin
-                )
+            // The configured port alone could belong to another local SMTP service if our inbox
+            // failed to bind. Only the live Mailbox can say this app owns a ready listener.
+            MailSendTool {
+                await MainActor.run {
+                    Mailbox.shared.mailSendPort.map(MailSendTool.Endpoint.init(port:))
+                }
             },
+            MailListTool(client: mailClient),
+            MailReadTool(client: mailClient),
+            WorkspaceStartTool(
+                start: { [weak self] order, project, identity, origin in
+                    guard let self else { throw AppNotReady.stillStartingUp }
+                    return try await self.startWorkspaceForBridge(
+                        order, in: project, from: identity, origin: origin
+                    )
+                },
+                // A `project_checkout` call whose project already has one: a chat in it, through
+                // the same door as `chat_create`.
+                addChat: { [weak self] workspaceID, order in
+                    guard let self else { return .refused("Bloom is still starting up.") }
+                    return await self.createChatForBridge(order, in: workspaceID, allowsCLIMessage: true)
+                }
+            ),
             ChatCreateTool { [weak self] workspaceID, order in
                 guard let self else { return .refused("Bloom is still starting up.") }
                 return await self.createChatForBridge(order, in: workspaceID)
             },
-            ChatCloseTool { [weak self] workspaceID, sessionID in
+            ChatCloseTool { [weak self] workspaceID, sessionID, isAskingChat in
                 guard let self else { return .refused("Bloom is still starting up.") }
-                return await self.closeChatForBridge(sessionID, in: workspaceID)
+                return await self.closeChatForBridge(sessionID, in: workspaceID, isAskingChat: isAskingChat)
             },
             ChatRenameTool { [weak self] workspaceID, sessionID, title in
                 guard let self else { return .refused("Bloom is still starting up.") }
@@ -120,9 +140,17 @@ extension AppModel {
             BrowserWaitTool(browser),
             BrowserConsoleTool(browser),
             BrowserNetworkTool(browser),
+            BrowserBatchTool(browser),
             WorkspaceArchiveTool { [weak self] order in
                 guard let self else { return .refused("Bloom is still starting up.") }
                 return await self.archiveWorkspaceForBridge(order)
+            },
+            WorkspaceHoldTool { [weak self] workspaceID, sessionID in
+                await self?.bookHold(of: workspaceID, after: sessionID)
+            },
+            WorkspaceRestoreTool { [weak self] workspace in
+                guard let self else { return .refused("Bloom is still starting up.") }
+                return await self.restoreWorkspaceForBridge(workspace)
             },
             WorkspaceMergeTool { [weak self] workspace, pullRequest, method in
                 guard let self else {
@@ -179,9 +207,13 @@ extension AppModel {
             return .refused("This workspace is no longer active. Refresh workspace_list.")
         }
         guard let sessionID = order.afterTurnOf else {
-            return await archive(current, deleteBranch: false, allowsConfirmation: false)
+            return await archiveForBridge(
+                current, review: order.review, requester: .otherAgent, reason: order.reason
+            )
         }
-        return bookArchiveForBridge(of: current, after: sessionID)
+        return bookArchiveForBridge(
+            of: current, after: sessionID, review: order.review, reason: order.reason
+        )
     }
 
     /// Confirms that the path the model named is a real image or movie inside its own worktree.
@@ -278,15 +310,22 @@ extension AppModel {
                 ComposerControls.contextWindowKey(sessionID: sessionID)
             ))
             let codexFastMode = CodexSpeed.override(stored: try await store.setting(CodexSpeed.key(sessionID: sessionID)))
+            // An advisor switched off to save tokens stays off in the helper.
+            let advisor = ChatAdvisor(stored: try await store.setting(ChatAdvisor.key(sessionID: sessionID)))
             controls = ComposerControls(
                 session: session,
                 isFastMode: false,
                 outputStyle: OutputStyle.defaultName,
                 codexContextWindow: contextWindow,
-                codexFastMode: codexFastMode
+                codexFastMode: codexFastMode,
+                advisor: advisor
             )
         }
         controls = try await workspaceControls(for: order, inheriting: controls)
+        let defaultTerminalChat = try await store.setting(AppDefaults.Key.terminalChat) == "1"
+        let opensWith = order.startMode(
+            defaultTerminalChat: defaultTerminalChat, agent: controls.agentKind
+        )
 
         // Both halves of the order's source, handed to the same two arguments the create window's
         // two tabs fill in. Nothing is decided here: `AgentStartSource` has already found the
@@ -296,19 +335,22 @@ extension AppModel {
             in: repo,
             prompt: order.prompt,
             baseBranch: order.source.baseBranch,
+            opensWith: opensWith,
             branch: nil,
             controls: controls,
             select: false,
             origin: origin,
             name: order.name,
-            checkout: order.source.checkout
+            checkout: order.source.checkout,
+            kind: order.source.kind
         )
 
         return StartedWorkspaceSummary(
             workspaceID: workspace.id,
             name: workspace.name,
             branch: workspace.branch,
-            path: workspace.path
+            path: workspace.path,
+            terminalChat: opensWith.cliAgentKind != nil
         )
     }
 
@@ -340,13 +382,14 @@ extension AppModel {
             inheriting: inherited
         )
 
-        if let permission = order.permissionMode {
+        let modes = order.modes(on: controls.agentKind)
+        if let permission = modes.permission {
             guard controls.availablePermissionModes.contains(permission) else {
                 throw BridgeAgentControlFailure.unsupportedPermission(permission, agent: controls.agentKind)
             }
             controls.permissionMode = permission
         }
-        if let interaction = order.interactionMode {
+        if let interaction = modes.interaction {
             guard interaction.nearest(on: controls.agentKind) == interaction else {
                 throw BridgeAgentControlFailure.unsupportedInteraction(interaction, agent: controls.agentKind)
             }
@@ -533,7 +576,9 @@ extension AppModel {
     /// Adds a chat through the same lifecycle as the `+` menu, without selecting another
     /// workspace in the owner's window. `createChat` also settles the project's current defaults
     /// and any terminal-backed chat before the result is exposed.
-    func createChatForBridge(_ order: ChatCreateOrder, in workspaceID: WorkspaceID) async -> ChatCreateOutcome {
+    func createChatForBridge(
+        _ order: ChatCreateOrder, in workspaceID: WorkspaceID, allowsCLIMessage: Bool = false
+    ) async -> ChatCreateOutcome {
         guard let model = paneTarget(workspaceID) else {
             return .refused("That workspace is not open in Bloom any more, so a chat was not created.")
         }
@@ -543,7 +588,7 @@ extension AppModel {
 
         let controls: ComposerControls
         do {
-            let defaults = try await resolvedControls(for: repo)
+            let defaults = try await resolvedControls(for: repo, beside: model.activeSession)
             controls = try await chatControls(for: order, inheriting: defaults)
         } catch {
             return .refused(error.readableMessage)
@@ -552,7 +597,10 @@ extension AppModel {
         guard let content = await model.createChat(
             title: order.title,
             controls: controls,
-            usesCLI: order.terminalChat
+            usesCLI: order.terminalChat,
+            message: order.message,
+            messageSender: order.messageSender,
+            allowsCLIMessage: allowsCLIMessage
         ),
               case .chat(let sessionID) = content,
               let session = model.sessions.first(where: { $0.id == sessionID }) else {
@@ -568,9 +616,13 @@ extension AppModel {
 
     /// Closes only a settled chat and leaves at least one top-level conversation behind. Those
     /// two checks are what make this safe to self-approve: a bridge call cannot cut off work in
-    /// flight or leave a workspace with no handover destination. `closeSession` keeps the
-    /// transcript in Recently Closed and performs all runner, tab and bridge-token cleanup.
-    func closeChatForBridge(_ sessionID: SessionID, in workspaceID: WorkspaceID) async -> ChatCloseOutcome {
+    /// flight or leave a workspace with no handover destination. The asking chat's own close is
+    /// booked instead, and runs through here again with nothing excused once its turn has ended.
+    /// `closeSession` keeps the transcript in Recently Closed and performs all runner, tab and
+    /// bridge-token cleanup.
+    func closeChatForBridge(
+        _ sessionID: SessionID, in workspaceID: WorkspaceID, isAskingChat: Bool = false
+    ) async -> ChatCloseOutcome {
         guard let model = paneTarget(workspaceID) else {
             return .refused("That workspace is not open in Bloom any more, so no chat was closed.")
         }
@@ -580,20 +632,69 @@ extension AppModel {
         }) else {
             return .refused("That chat is not open in '\(model.workspace.name)' any more. Refresh chat_list.")
         }
-        if let refusal = BridgeChatClosure.refusal(
-            title: ChatListTool.title(of: session),
-            isRunning: model.isRunning(session),
-            otherTopLevelChats: TabSet.tabbable(model.sessions).count - 1
-        ) {
-            return .refused(refusal)
-        }
 
         let summary = bridgeSummary(session, in: model.workspace)
+        switch BridgeChatClosure.verdict(BridgeChatClosure.Request(
+            title: ChatListTool.title(of: session),
+            isRunning: model.isRunning(session),
+            isAskingChat: isAskingChat,
+            isTerminalChat: CenterTabStore.shared.terminal(for: session.id, in: workspaceID) != nil,
+            otherTopLevelChats: TabSet.tabbable(model.sessions).count - 1
+        )) {
+        case .refused(let refusal):
+            return .refused(refusal)
+        case .closeAfterTurn:
+            bookChatClose(session.id)
+            return .requested(summary)
+        case .closeNow:
+            break
+        }
+
         await model.closeSession(session)
         guard !model.sessions.contains(where: { $0.id == session.id }) else {
             return .refused("Bloom could not close that chat.")
         }
         return .closed(summary)
+    }
+
+    /// Runs a close the chat booked on itself, now that its turn has ended.
+    ///
+    /// Called after the drain, so a queued message has usually started the next turn already. The
+    /// close runs in its own task because it tears down the transcript whose event loop is calling
+    /// this, and is decided there against the state the drain left. See `BridgeChatClosure.atTurnEnd`.
+    func closeChatIfRequested(_ session: Session, wasStopped: Bool, failed: Bool = false) {
+        guard let workspaceID = session.workspaceID, takeChatCloseBooking(session.id) else { return }
+        Task {
+            guard let model = paneTarget(workspaceID), !isArchiving(workspaceID) else { return }
+            let chat = "'\(ChatListTool.title(of: session))' in \(model.workspace.name) asked to be closed when its turn ended."
+            switch await bookedClose(session.id, in: model, wasStopped: wasStopped, failed: failed) {
+            case .close:
+                guard case .refused(let reason) = await closeChatForBridge(session.id, in: workspaceID) else { return }
+                notice = BloomNotice(message: "\(chat) \(reason)", dismissal: .untilDismissed)
+            case .dropped(let reason):
+                notice = BloomNotice(message: "\(chat) \(reason)")
+            case .refused(let reason):
+                notice = BloomNotice(message: "\(chat) \(reason)", dismissal: .untilDismissed)
+            }
+        }
+    }
+
+    private func bookedClose(
+        _ sessionID: SessionID, in model: WorkspaceModel, wasStopped: Bool, failed: Bool
+    ) async -> BridgeChatClosure.BookedClose {
+        await model.reloadSessions()
+        let sessions = model.sessions
+        guard let session = sessions.first(where: { $0.id == sessionID }) else { return .close }
+        let crewWorking = sessions.contains { $0.parentSessionID == sessionID && model.isRunning($0) }
+        let queued = (try? await store?.pendingDeliveries(sessionID: sessionID))?.isEmpty == false
+        return BridgeChatClosure.atTurnEnd(BridgeChatClosure.TurnEnd(
+            wasStopped: wasStopped,
+            failed: failed,
+            isAwaitingLimitResume: model.existingTranscript(for: sessionID)?.limitResumeWatch.isArmed == true,
+            isWorking: model.isRunning(session) || crewWorking,
+            hasQueuedMessages: queued,
+            otherTopLevelChats: TabSet.tabbable(sessions).count - 1
+        ))
     }
 
     /// Renames the row through the same column-only write the tab strip uses. The handler has

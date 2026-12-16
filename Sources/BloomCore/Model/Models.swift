@@ -163,6 +163,13 @@ public struct Workspace: Identifiable, Sendable, Hashable, Codable {
     public var changedFiles: Int
     public var unread: Bool
     public var pinned: Bool
+    /// Set aside while somebody else has the next move, such as a review. The sidebar draws it under
+    /// On hold instead of in its project, and any message sent to it clears the mark.
+    public var onHold: Bool
+    /// When it was last put on hold, for the most recent first order of On hold. Nil while it is
+    /// not held, and for a hold written before this column existed. `Store.update` keeps it in
+    /// step with `onHold`, so no writer of the mark has to remember it.
+    public var onHoldAt: Date?
     /// A colour the user put on this row so they can find it again, as a hex string, or nil.
     ///
     /// Nil is the normal case and has to look like nothing at all, which is why it is a nullable
@@ -216,6 +223,13 @@ public struct Workspace: Identifiable, Sendable, Hashable, Codable {
     /// Not on the public initialiser, for the reason `state` is not: outside the module there is
     /// nothing that legitimately knows this at the moment a workspace is created.
     public var pullRequestNumber: Int?
+    /// Whether the folder is a worktree Bloom cut or the project's own checkout. See
+    /// `WorkspaceKind`, which holds what each of the two may have done to it.
+    ///
+    /// `internal(set)` and absent from the public initialiser, for the reason `state` is: a row
+    /// that changed kind after it was made would be a project checkout archived as a worktree, and
+    /// only `WorkspaceManager` makes one. `Store.upsert` writes it on insert and never again.
+    public internal(set) var kind: WorkspaceKind
 
     /// A workspace as it is at rest: the three lifecycle columns spelled out.
     ///
@@ -252,10 +266,13 @@ public struct Workspace: Identifiable, Sendable, Hashable, Codable {
         changedFiles: Int = 0,
         unread: Bool = false,
         pinned: Bool = false,
+        onHold: Bool = false,
+        onHoldAt: Date? = nil,
         colour: String? = nil,
         origin: WorkspaceOrigin = .user,
         port: Int = 0,
-        pullRequestNumber: Int? = nil
+        pullRequestNumber: Int? = nil,
+        kind: WorkspaceKind = .worktree
     ) {
         self.id = id
         self.repoID = repoID
@@ -275,10 +292,13 @@ public struct Workspace: Identifiable, Sendable, Hashable, Codable {
         self.changedFiles = changedFiles
         self.unread = unread
         self.pinned = pinned
+        self.onHold = onHold
+        self.onHoldAt = onHoldAt
         self.colour = colour
         self.origin = origin
         self.port = port
         self.pullRequestNumber = pullRequestNumber
+        self.kind = kind
     }
 
     /// A brand new workspace, which is the only kind anybody outside the module has any business
@@ -658,9 +678,12 @@ public struct PullRequest: Sendable, Hashable, Codable {
     public var checksSummary: String
     public var reviewDecision: String?
     /// The head branch as GitHub knows it. Empty when the gh version in use did not report it.
-    /// This is the branch merging deletes, so the confirmation names this one rather than the
-    /// local checkout's idea of it.
+    /// The agent route may delete this branch after merging, so its confirmation names the
+    /// server's branch rather than the local checkout's idea of it.
     public var branch: String
+    /// GitHub's target and head commit when last read. Direct merges require both to still match.
+    public var baseBranch: String?
+    public var headRevision: String?
     /// When it stopped being open, whether by merging or by being closed. Nil while it is open,
     /// and nil from a gh old enough not to report it.
     ///
@@ -668,6 +691,12 @@ public struct PullRequest: Sendable, Hashable, Codable {
     /// A pull request that ended before the workspace asking about it was created belongs to an
     /// earlier life of that name. See `PullRequestOwnership`.
     public var closedAt: Date?
+    /// Which server answered. Every value built before there was a second forge is GitHub's.
+    public var forge: Forge
+    /// Why the server will refuse a merge that nothing else here explains. Always empty on GitHub.
+    public var blockers: [MergeBlocker]
+    /// GitLab's effective squash choice, including project rules. Nil when it was not read.
+    public var squashesOnMerge: Bool?
 
     public init(
         number: Int,
@@ -680,7 +709,12 @@ public struct PullRequest: Sendable, Hashable, Codable {
         checksSummary: String = "",
         reviewDecision: String? = nil,
         branch: String = "",
-        closedAt: Date? = nil
+        baseBranch: String? = nil,
+        headRevision: String? = nil,
+        closedAt: Date? = nil,
+        forge: Forge = .gitHub,
+        blockers: [MergeBlocker] = [],
+        squashesOnMerge: Bool? = nil
     ) {
         self.number = number
         self.title = title
@@ -692,7 +726,12 @@ public struct PullRequest: Sendable, Hashable, Codable {
         self.checksSummary = checksSummary
         self.reviewDecision = reviewDecision
         self.branch = branch
+        self.baseBranch = baseBranch
+        self.headRevision = headRevision
         self.closedAt = closedAt
+        self.forge = forge
+        self.blockers = blockers
+        self.squashesOnMerge = squashesOnMerge
     }
 }
 

@@ -20,18 +20,22 @@ extension WorkspaceModel {
         for tab: CenterTab,
         siblings: [PaneContent],
         splitColumn: @escaping @MainActor (SplitAxis, PaneKind) -> Void,
+        closeColumn: (@MainActor () -> Void)?,
         paneMenu: (@MainActor () -> NSMenu)?
     ) -> some View {
         if let sessionID = tab.agentSessionID, pendingCLILaunches.contains(sessionID) {
             TerminalView(
                 tab: TerminalTab(id: TerminalTabID(tab.id), workspaceID: workspace.id, title: tab.title),
-                workspace: workspace, repo: repo, port: port,
+                owner: .workspace(workspace, repo, port: port),
                 output: (sessions.first { $0.id == sessionID }?.agentKind ?? .claudeCode)
                     .interactiveSetupOutput(prompt: pendingCLIPrompts[sessionID], log: setupOutput)
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            ToolPaneView(model: self, tab: tab, siblings: siblings, splitColumn: splitColumn, paneMenu: paneMenu)
+            ToolPaneView(
+                model: self, tab: tab, siblings: siblings,
+                splitColumn: splitColumn, closeColumn: closeColumn, paneMenu: paneMenu
+            )
         }
     }
 

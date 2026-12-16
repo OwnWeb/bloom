@@ -6,26 +6,10 @@ import BloomCore
 /// This is the one row allowed to grow past a single line, because it is the row the user is
 /// actually watching.
 ///
-/// It uses the same columns as a stored row, so the moment a streamed line is replaced by its
-/// persisted twin nothing moves. A transcript that jumps as rows land is the main way this screen
-/// reads as unfinished. That is why the text goes through `MarkdownView`, the renderer the stored
-/// row uses, rather than the plain `Text` it used to: drawn raw, a fenced block showed its own
-/// backtick fence markers as prose for the length of the answer and then turned into a titled code
-/// block with a copy button the instant the turn ended, which is exactly the jump the columns are
-/// lined up to avoid. An agent writes fenced code in most answers of any length, so this was most
-/// answers.
-///
-/// The reason it was plain `Text` was cost, and that was worth measuring rather than assuming.
-/// A release build parses a finished 2KB answer in 1.1ms and a 10KB one in 2.9ms; the worst single
-/// delta over a whole 10KB stream measured 2.7ms, well inside a frame, and the parser was written
-/// for this (`MarkdownParser` is a bounded hand-written scanner, and every prefix of a document
-/// parses). What it must not do is evict the transcript's parse cache one prefix at a time, which
-/// is why streaming text is parsed through a slot of its own.
-///
-/// A fence that has not closed yet is not a problem to be worked around: `parseFence` runs to the
-/// end of the input and hands back a code block whether the closing marker has arrived or not, so
-/// the block appears the moment the opening marker does and then grows. Nothing swaps layout when
-/// the fence completes. `MarkdownParserTests` holds that property down.
+/// It uses the same columns as a stored row. Live Markdown is flattened into one styled text view
+/// while it grows, then the settled answer gains the full block layout and controls. Keeping one
+/// live view avoids the SwiftUI stack layout crashes seen when a long answer changed its block
+/// tree on every delta.
 ///
 /// ## What fades here, and what must never
 ///
@@ -43,9 +27,30 @@ import BloomCore
 /// follows it into the saved row, honouring Reduce Motion. Once per block, nothing per delta.
 struct StreamingRowView: View {
     let transcript: TranscriptModel
+    /// Behind another workspace the row reads the stream every `dormantRefresh` rather than per
+    /// delta: re-parsing the whole tail per delta there cost 5 to 14 times an idle window. Refreshing
+    /// at all bounds the catch-up a reader sees on returning mid-stream.
+    var column: WorkspaceColumnActivity?
+    @State private var held: HeldStream?
+    private static let dormantRefresh = Duration.seconds(2)
+
+    private struct HeldStream: Equatable {
+        var text: String
+        var thinking: String
+        var thinkingTokens: Int
+    }
+
+    /// Nil while the column is in front, and for the one pass before `held` is taken.
+    private var dormant: HeldStream? {
+        column?.isActive == false ? held : nil
+    }
+
+    private var streamingText: String { dormant?.text ?? transcript.streamingText }
+    private var streamingThinking: String { dormant?.thinking ?? transcript.streamingThinking }
+    private var thinkingTokens: Int { dormant?.thinkingTokens ?? transcript.thinkingTokens }
 
     private var hasVisibleStream: Bool {
-        !transcript.streamingThinking.isEmpty || !transcript.streamingText.isEmpty
+        !streamingThinking.isEmpty || !streamingText.isEmpty
     }
 
     /// Compaction is the one status that is not the agent working for you, so it is the one that
@@ -62,17 +67,17 @@ struct StreamingRowView: View {
         // Spacing 0, like the stored row list: each piece below carries the same padding its
         // persisted twin does, so replacing one with the other moves nothing.
         VStack(alignment: .leading, spacing: 0) {
-            if !transcript.streamingThinking.isEmpty {
+            if !streamingThinking.isEmpty {
                 StreamingThinkingView(
-                    text: transcript.streamingThinking,
-                    tokens: transcript.thinkingTokens
+                    text: streamingThinking,
+                    tokens: thinkingTokens
                 )
                 .transaction { $0.animation = nil }
                 .messageArrival(transcript.messageArrivals.stream(.thinking))
             }
 
-            if !transcript.streamingText.isEmpty {
-                ProseRowView(text: transcript.streamingText, isStreaming: true, copyText: nil)
+            if !streamingText.isEmpty {
+                ProseRowView(text: streamingText, isStreaming: true, copyText: nil)
                     // Streamed text arrives many times a second, and every one of those deltas
                     // runs through here. Nothing inside this block may carry an animation: see
                     // the note under `body`.
@@ -109,6 +114,20 @@ struct StreamingRowView: View {
                 let label = transcript.statusLabel ?? (transcript.isRunning ? "Working" : "Starting")
                 StreamingStatusView(mark: mark(for: label), text: label)
                     .transaction { $0.animation = nil }
+            }
+        }
+        .task(id: column?.isActive ?? true) {
+            guard column?.isActive == false else {
+                held = nil
+                return
+            }
+            while !Task.isCancelled {
+                let current = HeldStream(
+                    text: transcript.streamingText, thinking: transcript.streamingThinking,
+                    thinkingTokens: transcript.thinkingTokens
+                )
+                if current != held { held = current }
+                try? await Task.sleep(for: Self.dormantRefresh)
             }
         }
     }

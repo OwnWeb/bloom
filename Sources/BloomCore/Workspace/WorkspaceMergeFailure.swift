@@ -35,6 +35,8 @@ public enum WorkspaceMergeTrouble: Sendable, Equatable {
     case archived(workspace: String)
     /// Active, but the worktree is not on disk any more.
     case worktreeGone(workspace: String)
+    /// The project's own checkout, which has no pull request of its own. See `WorkspaceKind`.
+    case projectCheckout(workspace: String)
     /// gh could not be asked, so nothing is known about the pull request.
     case githubUnavailable(GitHubAccess)
     /// gh could be asked and did not answer. The one refusal here that is worth retrying.
@@ -103,6 +105,14 @@ public enum WorkspaceMergeTrouble: Sendable, Equatable {
                 on disk, although Bloom still has it as an active workspace. Something moved or \
                 deleted it outside Bloom. Retrying will not help. Tell the owner, and leave the \
                 pull request alone until they have looked.
+                """
+
+        case .projectCheckout(let workspace):
+            return """
+                Bloom will not ask for a merge in '\(workspace)' because it is the project's own \
+                checkout rather than a worktree, and Bloom keeps no pull request for it. Retrying \
+                will not help. A pull request for the branch it is on is the owner's to merge from \
+                wherever it was opened.
                 """
 
         case .githubUnavailable(.notInstalled):
@@ -213,6 +223,14 @@ public enum WorkspaceMergeTrouble: Sendable, Equatable {
                 queued message is not a turn that has begun and this call would be answering with \
                 something untrue. Wait for the turn to finish, check with workspace_list that \
                 nothing is agent_running, then ask again.
+                """
+        case .command:
+            // Not reached today: the hold this tool reads comes from the store, and a `!` command
+            // is the composer's, which the store does not know about. Worded for when it is.
+            return """
+                Bloom will not ask for a merge in '\(workspace)' because the owner is running a \
+                command in its chat, and anything said there waits for that command's output. \
+                Wait for it to finish, then ask again.
                 """
         case .none:
             // Unreachable: `.none` is what lets a send through. Said plainly rather than left to a

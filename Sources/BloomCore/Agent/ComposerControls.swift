@@ -52,11 +52,13 @@ public struct ComposerControls: Equatable, Sendable {
     /// How the agent is asked to write, by name. `OutputStyle.defaultName` for "leave it alone",
     /// which is what a session is until somebody picks something else.
     public var outputStyle: String
+    /// Claude Code only, and `.appDefault` until somebody picks something else. See `ChatAdvisor`.
+    public var advisor: ChatAdvisor
     /// How large a Codex chat tells its server the model's context window is, in tokens, or
     /// `CodexContextWindow.modelDefault` for whatever Codex's own catalogue says. Ignored on
     /// every other backend, which is why the picker is not drawn there. See `CodexContextWindow`.
     public var codexContextWindow: Int
-    /// Whether this chat has a worktree behind it. False is Ask Bloom, and it is here rather than
+    /// Whether this chat has a worktree behind it. False is a project-free conversation, and it is here rather than
     /// left to the view because it changes what the permission menu has to say. See
     /// `permissionModeNote`.
     public var hasWorktree: Bool
@@ -71,7 +73,8 @@ public struct ComposerControls: Equatable, Sendable {
         codexContextWindow: Int = CodexContextWindow.modelDefault,
         hasWorktree: Bool = true,
         codexFastMode: Bool? = nil,
-        interactionMode: InteractionMode = .build
+        interactionMode: InteractionMode = .build,
+        advisor: ChatAdvisor = .appDefault
     ) {
         self.model = model
         self.effort = effort
@@ -86,6 +89,7 @@ public struct ComposerControls: Equatable, Sendable {
         self.codexContextWindow = codexContextWindow
         self.hasWorktree = hasWorktree
         self.interactionMode = interactionMode.nearest(on: agentKind)
+        self.advisor = advisor
     }
 
     public init(
@@ -93,7 +97,8 @@ public struct ComposerControls: Equatable, Sendable {
         isFastMode: Bool,
         outputStyle: String,
         codexContextWindow: Int = CodexContextWindow.modelDefault,
-        codexFastMode: Bool? = nil
+        codexFastMode: Bool? = nil,
+        advisor: ChatAdvisor = .appDefault
     ) {
         self.init(
             model: session.model,
@@ -107,7 +112,8 @@ public struct ComposerControls: Equatable, Sendable {
             // worktree cannot forget to say so.
             hasWorktree: session.workspaceID != nil,
             codexFastMode: codexFastMode,
-            interactionMode: session.interactionMode
+            interactionMode: session.interactionMode,
+            advisor: advisor
         )
     }
 
@@ -149,10 +155,9 @@ public struct ComposerControls: Equatable, Sendable {
     /// the same words would mean the whole machine.
     public var permissionModeNote: String? {
         guard !hasWorktree else { return nil }
-        return "This conversation has no worktree, so anything wider than "
-            + "\(PermissionMode.auto.label(on: agentKind)) reaches the whole machine "
-            + "rather than a copy of a project. Whatever you choose lasts until Bloom "
-            + "next starts, and then it is back to that."
+        return "This conversation has no worktree, so permissions beyond "
+            + "\(PermissionMode.auto.label(on: agentKind)) can reach the whole machine "
+            + "rather than a copy of a project. Your choice is saved for this conversation."
     }
 
     /// Whether this backend has output styles at all.
@@ -166,6 +171,11 @@ public struct ComposerControls: Equatable, Sendable {
     /// that quietly offers only what the running backend has is a picker that cannot lie, and a
     /// sentence about a control that is not there is a sentence nobody is looking for.
     public var offersOutputStyle: Bool {
+        agentKind == .claudeCode
+    }
+
+    /// The advisor is a Claude Code setting too, so the same answer.
+    public var offersAdvisor: Bool {
         agentKind == .claudeCode
     }
 
@@ -204,7 +214,7 @@ public struct ComposerControls: Equatable, Sendable {
         )
     }
 
-    // MARK: - The three that are not columns
+    // MARK: - The ones that are not columns
 
     /// Fast mode has no column on `Session`, so it lives in the store's key value table. Per
     /// session, and it survives a relaunch, which is all it promises.
@@ -249,6 +259,7 @@ public struct ComposerControls: Equatable, Sendable {
             (CodexSpeed.key(sessionID: sessionID), codexFastMode.map { $0 ? "1" : "0" }),
             (Self.outputStyleKey(sessionID: sessionID), OutputStyle.isDefault(outputStyle) ? nil : outputStyle),
             (Self.contextWindowKey(sessionID: sessionID), CodexContextWindow.stored(codexContextWindow)),
+            (ChatAdvisor.key(sessionID: sessionID), advisor.storedValue),
             (Self.defaultsAppliedKey(sessionID: sessionID), "1"),
         ]
     }

@@ -312,11 +312,32 @@ public extension AppDefaults {
     }
 
     /// What a brand new session inherits: the Settings defaults, with the default preset over
-    /// them when there is one. Settings itself reads `load`, so the screen keeps showing and
-    /// saving its own values rather than the preset's.
-    static func loadForNewSessions(from store: Store) async -> AppDefaults {
+    /// them when there is one, and otherwise the last model chosen in a footer. Settings itself
+    /// reads `load`, so the screen keeps showing and saving its own values rather than these.
+    ///
+    /// A last choice the account cannot run is skipped rather than applied, so the next layer down
+    /// answers instead of a chat opening on a model that refuses it. See `ModelAvailability`.
+    ///
+    /// - Parameter workspace: the model of the chat a new one opens beside, which takes the place
+    ///   of the app-wide last choice. That choice is written by every footer in every workspace, so
+    ///   picking Fable in one workspace used to open the next chat of an unrelated one on Fable.
+    static func loadForNewSessions(
+        from store: Store,
+        models: [AgentKind: [AgentModel]] = [:],
+        workspace: LastModelChoice? = nil
+    ) async -> AppDefaults {
         let defaults = await load(from: store)
-        guard let preset = await ModelPresetList.load(from: store).defaultPreset else { return defaults }
-        return defaults.applying(preset)
+        if let preset = await ModelPresetList.load(from: store).defaultPreset {
+            return defaults.applying(preset)
+        }
+        let candidate: LastModelChoice? = if let workspace {
+            workspace
+        } else {
+            await LastModelChoice.load(from: store)
+        }
+        guard let last = candidate,
+              ModelAvailability.isUsable(model: last.model, on: last.backend, models: models)
+        else { return defaults }
+        return defaults.applying(last)
     }
 }

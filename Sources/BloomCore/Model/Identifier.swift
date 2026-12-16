@@ -58,9 +58,21 @@ public struct RepoID: Identifier {
     public init(_ rawValue: String) { self.rawValue = rawValue }
 }
 
+/// A named, isolated CLI sign-in managed by Bloom.
+public struct AgentAccountProfileID: Identifier {
+    public let rawValue: String
+    public init(_ rawValue: String) { self.rawValue = rawValue }
+}
+
 /// A worktree on disk. The id outlives the worktree: an archived workspace keeps its row, and the
 /// row is what a restore reads.
 public struct WorkspaceID: Identifier {
+    public let rawValue: String
+    public init(_ rawValue: String) { self.rawValue = rawValue }
+}
+
+/// One dated or ordered group in Home's mixed workspace and conversation list.
+public struct HomeMixedGroupID: Identifier {
     public let rawValue: String
     public init(_ rawValue: String) { self.rawValue = rawValue }
 }
@@ -79,6 +91,12 @@ public struct TerminalTabID: Identifier {
     public init(_ rawValue: String) { self.rawValue = rawValue }
 }
 
+/// A pane in a project-free conversation. Its first pane also names the tab containing it.
+public struct ConversationPaneID: Identifier {
+    public let rawValue: String
+    public init(_ rawValue: String) { self.rawValue = rawValue }
+}
+
 /// A review note left on a line of a diff.
 public struct ReviewCommentID: Identifier {
     public let rawValue: String
@@ -93,6 +111,13 @@ public struct QuickPromptID: Identifier {
 
 /// One of the owner's saved model presets, the named sets the composer's model menu lists.
 public struct ModelPresetID: Identifier {
+    public let rawValue: String
+    public init(_ rawValue: String) { self.rawValue = rawValue }
+}
+
+/// One saved reference on a workspace: a task, a merge request, a link somebody keeps looking for.
+/// See `WorkspaceReference`.
+public struct WorkspaceReferenceID: Identifier {
     public let rawValue: String
     public init(_ rawValue: String) { self.rawValue = rawValue }
 }
@@ -128,6 +153,16 @@ public struct WorkspaceMessageID: Identifier {
 
 /// A request to be told when another workspace's turn finishes.
 public struct WorkspaceDoneWatchID: Identifier {
+    public let rawValue: String
+    public init(_ rawValue: String) { self.rawValue = rawValue }
+}
+
+/// One message in a Mailpit mailbox, as Mailpit names it.
+///
+/// Not a Bloom row: Mailpit assigns it, Bloom never makes one, and it means nothing once the
+/// mailbox is cleared. It has a type anyway, because the API and the selected message both use it;
+/// a bare string could be mistaken for a workspace id or an attachment part.
+public struct MailpitMessageID: Identifier {
     public let rawValue: String
     public init(_ rawValue: String) { self.rawValue = rawValue }
 }

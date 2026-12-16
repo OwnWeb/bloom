@@ -64,6 +64,8 @@ struct ComposerTextEditor: NSViewRepresentable {
     /// The way in for the one edit the composer makes that the user did not type: a file arriving
     /// after it has been copied. See `ComposerEditorHandle`.
     var handle: ComposerEditorHandle?
+    /// Whether an input method or dictation holds uncommitted text, which the binding leaves out.
+    var onComposingChange: @MainActor (Bool) -> Void = { _ in }
 
     /// The conversation's text size, so what you type is set at the size you read. Without it the
     /// SwiftUI placeholder behind this view would grow and the typed text would not.
@@ -154,6 +156,7 @@ struct ComposerTextEditor: NSViewRepresentable {
         }
         textView.onWindowChange = { [weak coordinator = context.coordinator, weak textView] in
             guard let coordinator, let textView else { return }
+            coordinator.parent.handle?.resumeRoutedDrops()
             coordinator.applyFocus(to: textView)
         }
         textView.onAttach = { [weak coordinator = context.coordinator] sources, range in
@@ -217,8 +220,12 @@ struct ComposerTextEditor: NSViewRepresentable {
         textView.setAccessibilityLabel(accessibilityLabel)
 
         handle?.textView = textView
+        handle?.coordinator = context.coordinator
+        textView.dropHint = handle?.dropHint
+        textView.routedDropSession = handle?.dropEndpoint?.session
 
         let scrollView = NSScrollView()
+        scrollView.contentView = ComposerClipView()
         scrollView.documentView = textView
         scrollView.drawsBackground = false
         scrollView.hasVerticalScroller = true
@@ -231,6 +238,9 @@ struct ComposerTextEditor: NSViewRepresentable {
         guard let textView = scrollView.documentView as? ComposerTextView else { return }
         context.coordinator.parent = self
         handle?.textView = textView
+        handle?.coordinator = context.coordinator
+        textView.dropHint = handle?.dropHint
+        textView.routedDropSession = handle?.dropEndpoint?.session
         let theme = ColourThemePreference.shared.choice
         if let previous = context.coordinator.lastTheme, previous != theme {
             textView.needsDisplay = true
@@ -247,9 +257,12 @@ struct ComposerTextEditor: NSViewRepresentable {
 
         // Compared as the draft rather than as the string the view is holding: a chip is one
         // character there and a whole path here, and it is the draft the two have to agree about.
-        let rewritten = refaced || ComposerChipText.draft(of: Self.committed(in: textView)) != text
+        let replaced = ComposerChipText.draft(of: Self.committed(in: textView)) != text
+        let rewritten = refaced || replaced
         if rewritten {
+            if replaced { context.coordinator.endDictation(in: textView) }
             context.coordinator.write(text, into: textView, font: font)
+            context.coordinator.reportComposing(of: textView)
             place(caretAt: caret, in: textView, coordinator: context.coordinator)
         } else if caret != context.coordinator.lastReportedCaret {
             // A caret the view did not report is a caret code moved without touching the text:
@@ -348,6 +361,7 @@ struct ComposerTextEditor: NSViewRepresentable {
             parent.caret = caret
             lastReportedCaret = caret
             reportHeight(of: textView)
+            reportComposing(of: textView)
         }
 
         func textViewDidChangeSelection(_ notification: Notification) {
@@ -355,6 +369,30 @@ struct ComposerTextEditor: NSViewRepresentable {
             let location = draftOffset(textView.selectedRange().location, in: textView)
             lastReportedCaret = location
             if parent.caret != location { parent.caret = location }
+            reportComposing(of: textView)
+        }
+
+        private var isComposing = false
+
+        /// Deferred because `updateNSView` calls it after rewriting the storage.
+        func reportComposing(of textView: NSTextView) {
+            Task { [weak self, weak textView] in
+                guard let self, let textView, textView.hasMarkedText() != self.isComposing else { return }
+                self.isComposing.toggle()
+                self.parent.onComposingChange(self.isComposing)
+            }
+        }
+
+        /// A draft replaced from outside, a sent turn above all, ends the dictation going into it.
+        /// Left running, the next sentence lands in the box that was just emptied.
+        func endDictation(in textView: NSTextView) {
+            guard textView.window?.firstResponder === textView else { return }
+            guard let context = textView.inputContext else { return }
+            context.discardMarkedText()
+            // Private: the public `stopDictation:` toggles the Edit menu item and left the
+            // microphone key's session running.
+            let stop = Selector(("_stopDictation:"))
+            if context.responds(to: stop) { context.perform(stop, with: nil) }
         }
 
         /// Puts a draft into the view: words as words, files as the chips that stand for them.
@@ -520,6 +558,48 @@ struct ComposerTextEditor: NSViewRepresentable {
 @MainActor
 final class ComposerEditorHandle {
     fileprivate weak var textView: ComposerTextView?
+    fileprivate weak var coordinator: ComposerTextEditor.Coordinator?
+
+    /// What a file dropped elsewhere in the window is handed to. See `TypeToComposer.dropTarget`.
+    var dropEndpoint: ComposerDropEndpoint? {
+        didSet {
+            oldValue?.session.cancelAll()
+            dropHint.reset()
+            textView?.routedDropSession = dropEndpoint?.session
+        }
+    }
+
+    /// A relay can outlive the sheet or chat it delivered to. Its pending files belong to this
+    /// endpoint and must stop before the discarded draft can be written again.
+    func cancelRoutedDrops() {
+        dropEndpoint = nil
+        dropHint.reset()
+    }
+
+    /// AppKit can detach and reattach a retained editor without changing its SwiftUI identity.
+    /// Old promises stay cancelled while the reattached composer gets a fresh destination.
+    func resumeRoutedDrops() {
+        guard let endpoint = dropEndpoint, !endpoint.session.isActive else { return }
+        dropEndpoint = ComposerDropEndpoint(attach: endpoint.attach, fail: endpoint.fail)
+    }
+
+    let dropHint = ComposerDropHint()
+
+    /// Whether the editor is on screen in `window`, which a composer kept laid out for a workspace
+    /// the window has left is not.
+    func isShown(in window: NSWindow) -> Bool {
+        guard let textView else { return false }
+        return textView.window === window && !textView.isHiddenOrHasHiddenAncestor
+    }
+
+    /// The binding is set first: the deferred focus report would let a redraw in between read
+    /// "not focused" and take the keyboard back.
+    func takeKeyboard(in window: NSWindow) -> Bool {
+        guard let textView, let coordinator, isShown(in: window) else { return false }
+        coordinator.parent.isFocused = true
+        textView.setSelectedRange(NSRange(location: (textView.string as NSString).length, length: 0))
+        return window.makeFirstResponder(textView)
+    }
 
     /// Writes files into the draft at `range`, measured in the draft's own units.
     ///
@@ -587,4 +667,13 @@ final class ComposerEditorHandle {
         textView.setSelectedRange(NSRange(location: replaced.location + written.length, length: 0))
         return true
     }
+}
+
+/// The two things a composer lets the rest of the window do with a file dropped away from it:
+/// attach it, and report that it could not be read.
+@MainActor
+struct ComposerDropEndpoint {
+    let session = AttachmentDropSession()
+    var attach: @MainActor @Sendable ([AttachmentSource]) -> Bool
+    var fail: @MainActor @Sendable (String) -> Void
 }

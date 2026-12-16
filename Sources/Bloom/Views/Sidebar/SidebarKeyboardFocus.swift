@@ -1,7 +1,8 @@
 import AppKit
 import SwiftUI
 
-/// Whether the sidebar's table holds the keyboard in the key window, for the edge on its selection.
+/// Whether the sidebar's table holds the keyboard in the key window, and a guard against its
+/// native accent selection drawing.
 ///
 /// **Read from AppKit, because neither SwiftUI signal says it.** `backgroundProminence` inside a row
 /// under a `listRowBackground` does not follow the table's focus, and `@FocusState` on the list
@@ -117,9 +118,15 @@ final class SidebarKeyboardFocusView: NSView {
     /// stale one would answer false for ever.
     private func sidebarTable(in window: NSWindow) -> NSTableView? {
         let centre = convert(NSPoint(x: bounds.midX, y: bounds.midY), to: nil)
-        if let table, table.window === window, Self.covers(table, centre) { return table }
-        table = window.contentView.flatMap { Self.table(under: $0, covering: centre) }
+        table = Self.table(reusing: table, in: window, covering: centre)
         return table
+    }
+
+    /// The table last found, while it is still in this window and still under the point, else a
+    /// fresh search. The search walks every view in the window, transcript rows included.
+    static func table(reusing known: NSTableView?, in window: NSWindow, covering point: NSPoint) -> NSTableView? {
+        if let known, known.window === window, covers(known, point) { return known }
+        return window.contentView.flatMap { table(under: $0, covering: point) }
     }
 
     private static func covers(_ table: NSTableView, _ point: NSPoint) -> Bool {
@@ -127,7 +134,8 @@ final class SidebarKeyboardFocusView: NSView {
         return frame.convert(frame.bounds, to: nil).contains(point)
     }
 
-    private static func table(under view: NSView, covering point: NSPoint) -> NSTableView? {
+    /// Also how `SidebarOnHoldGap` finds the same table.
+    static func table(under view: NSView, covering point: NSPoint) -> NSTableView? {
         if let table = view as? NSTableView, covers(table, point) { return table }
         for subview in view.subviews {
             if let found = table(under: subview, covering: point) { return found }

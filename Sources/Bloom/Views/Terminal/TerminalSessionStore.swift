@@ -1,6 +1,7 @@
 import SwiftUI
 import Observation
 import BloomCore
+import Darwin
 
 /// The one place that owns live shells.
 ///
@@ -28,13 +29,16 @@ final class TerminalSessionStore {
     }
 
     func prepareCLICommand(
-        for session: Session, workspace: Workspace, prompt: String, resuming: String? = nil
-    ) throws -> String? {
+        for session: Session, workspace: Workspace, prompt: String, resuming: String? = nil,
+        accountHome: String? = nil, store: Store
+    ) async throws -> String? {
+        let advisor = session.agentKind == .claudeCode
+            ? await ChatAdvisor.launch(sessionID: session.id, in: store) : .consult(.inherit)
         let handle = cliBridge(for: session, workspace: workspace)
         return try session.agentKind.prepareInteractiveCommand(
             directory: workspace.path, prompt: prompt, sessionID: session.id,
             model: session.model, effort: session.effort, permissionMode: session.permissionMode,
-            resuming: resuming, bridge: handle
+            resuming: resuming, bridge: handle, accountHome: accountHome, advisor: advisor
         )
     }
 
@@ -178,12 +182,19 @@ final class TerminalSessionStore {
     ///
     /// The workspace is passed when the caller knows it, because a tab can be closed from the strip
     /// without ever having been drawn, and a pane that was never drawn has no owner recorded.
-    func closePanes(of ownerID: String, workspaceID: WorkspaceID? = nil) {
+    func closePanes(of ownerID: String, workspaceID: WorkspaceID? = nil, preserveLayout: Bool = false) {
         for pane in TerminalSplitStore.shared.panes(of: ownerID) {
             if let workspaceID { paneOwner[pane] = workspaceID }
             closePane(id: pane)
         }
-        TerminalSplitStore.shared.discard(ownerID: ownerID)
+        if !preserveLayout { TerminalSplitStore.shared.discard(ownerID: ownerID) }
+    }
+
+    /// An archived conversation may be restored with the same pane ids and fresh shells.
+    func reopenPanes(of ownerID: String) {
+        for pane in TerminalSplitStore.shared.panes(of: ownerID) {
+            closedPanes.remove(pane)
+        }
     }
 
     /// Whether a shell has been forked for one pane in this run of Bloom.
@@ -248,6 +259,30 @@ final class TerminalSessionStore {
               !view.hasExited else { return false }
         recall.remember(trimmed, sentTo: pane)
         type(trimmed, into: view, pane: pane)
+        return true
+    }
+
+    /// A finished chat run is no proof that the user has left its terminal idle. Never hand the
+    /// next launcher to an editor or a password prompt they started there afterwards.
+    func retypeIfIdle(_ command: String, inPane pane: String) async -> Bool {
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let view = terminals[pane], let process = view.process,
+              process.running, !view.hasExited, startingPanes.insert(pane).inserted else { return false }
+        defer { startingPanes.remove(pane) }
+
+        if let session = paneSession[pane] {
+            guard let persistence, let pids = await persistence.panePIDSnapshot(),
+                  let shell = pids[session], let table = await ProcessTable.current(),
+                  table.isBusy(shell: shell) == false,
+                  paneSession[pane] == session else { return false }
+        } else {
+            guard process.shellPid > 0, tcgetpgrp(process.childfd) == process.shellPid else { return false }
+        }
+        guard terminals[pane] === view, process.running, !view.hasExited else { return false }
+        recall.remember(trimmed, sentTo: pane)
+        // Discard an unfinished shell input line so it cannot become a prefix of the launcher.
+        view.send(txt: "\u{15}" + trimmed + "\n")
+        activity.typed(inPane: pane)
         return true
     }
 
@@ -317,9 +352,7 @@ final class TerminalSessionStore {
     /// `FolderTerminal.launchDirectory`.
     func terminal(
         for tab: TerminalTab,
-        workspace: Workspace,
-        repo: Repo?,
-        port: Int,
+        owner: TerminalOwner,
         directory: String = "",
         output: String? = nil
     ) -> BloomTerminalView {
@@ -339,14 +372,15 @@ final class TerminalSessionStore {
         if let output {
             if terminals[tab.id.rawValue] == nil {
                 terminals[tab.id.rawValue] = view
-                paneOwner[tab.id.rawValue] = workspace.id
+                paneOwner[tab.id.rawValue] = owner.id
             }
             view.showOutput(output)
             return view
         }
 
         var extra: [String: String] = [:]
-        if let repo, let store = repoStore {
+        if case .workspace(let workspace, let repo, let port) = owner,
+           let repo, let store = repoStore {
             extra = WorkspaceManager(store: store).environment(
                 for: workspace, repo: repo, port: port
             )
@@ -354,10 +388,18 @@ final class TerminalSessionStore {
 
         // `tab.id.rawValue` is the pane id here: a split hands each pane a `TerminalTab` carrying its own id,
         // and an unsplit tab is its own single pane.
-        paneOwner[tab.id.rawValue] = workspace.id
-        let start = FolderTerminal.launchDirectory(requested: directory, root: workspace.path)
-        let decision = persistence?.decision(workspaceID: workspace.id, paneID: tab.id.rawValue)
-            ?? .inProcess
+        paneOwner[tab.id.rawValue] = owner.id
+        let start = FolderTerminal.launchDirectory(requested: directory, root: owner.root)
+        let decision: TerminalStartDecision
+        switch owner {
+        case .workspace:
+            decision = persistence?.decision(workspaceID: owner.id, paneID: tab.id.rawValue)
+                ?? .inProcess
+        case .conversation:
+            // A project-free conversation is absent from the workspace census used by the tmux
+            // orphan sweep. Its layout persists, but each shell starts fresh on app launch.
+            decision = .inProcess
+        }
         if let command = persistence?.command, let session = decision.session {
             paneSession[tab.id.rawValue] = session
             view.start(TerminalLaunch.tmux(
@@ -517,11 +559,19 @@ final class TerminalSessionStore {
             if let workspace = try? await store.workspace(id: workspaceID),
                CenterTabStore.shared.terminal(for: sessionID, in: workspaceID)?.id == tab.id,
                !Task.isCancelled {
-                if let externalSession = externalSession ?? session.agentSessionID,
-                   let resume = try? prepareCLICommand(
-                       for: session, workspace: workspace, prompt: "", resuming: externalSession
-                   ) {
-                    if isPresent { await recall.rememberResume(resume, inPane: tab.id, store: store) }
+                if let externalSession = externalSession ?? session.agentSessionID {
+                    do {
+                        let accountHome = try await store.accountForLaunch(session: session)
+                            .map(store.agentAccountHome)
+                        if let resume = try await prepareCLICommand(
+                            for: session, workspace: workspace, prompt: "", resuming: externalSession,
+                            accountHome: accountHome, store: store
+                        ), isPresent {
+                            await recall.rememberResume(resume, inPane: tab.id, store: store)
+                        }
+                    } catch {
+                        // A missing profile must not turn a saved CLI thread into a system login.
+                    }
                 } else {
                     _ = cliBridge(for: session, workspace: workspace)
                 }

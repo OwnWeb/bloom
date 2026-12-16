@@ -41,8 +41,9 @@ contribute for free.
 
 | Item | Key | Enabled when |
 | --- | --- | --- |
-| New Workspace… | `⌘N` | a project exists |
+| New Workspace… | `⌘N` | always; opens on Conversation when no project exists |
 | New Workspace from Pull Request… | | a project exists |
+| New Conversation… | `⌘J` | always |
 | Project Settings… | `⇧⌘,` | a project exists |
 | New Session | `⌘T` | a workspace is selected |
 | New Terminal Tab | `⇧⌘T` | a workspace is selected |
@@ -77,13 +78,13 @@ contribute for free.
 | Focus Pane > Left / Right / Up / Down | | a split shell is in front |
 | Previous Tab / Next Tab | `⇧⌘[` `⇧⌘]` | the strip has more than one tab |
 | Go to Tab > (each tab) | `⌘1`…`⌘9` | the strip is not empty |
+| Back / Forward | `⌃⇧⇥` `⌃⇥` (not menu keys) | there is a place to go to |
 | Next / Previous Changed File | `⌥⌘J` `⌥⌘K` | a review is open and something changed |
 | Toggle Sidebar | `⌃⌘S` | always |
 | Toggle Inspector | `⌥⌘I` | a workspace is selected |
 | Next / Previous Workspace | `⌥⌘↓` `⌥⌘↑` | any workspace exists |
 | Next Unread | `⇧⌘U` | something is unread |
 | Go to Home | `⇧⌘H` | not already on Home |
-| Ask Bloom | `⌘J` | Ask Bloom is not open as the full pane |
 | Zoom In / Zoom Out / Actual Size | `⌘+` `⌘-` `⌘0` | the focused text can zoom |
 | Enter Full Screen | `⌃⌘F` | AppKit |
 
@@ -93,6 +94,7 @@ contribute for free.
 | --- | --- | --- |
 | Rename | | a workspace is the subject |
 | Pin / Unpin | | a live workspace is the subject |
+| Put on Hold / Take Off Hold | `⇧⌘O` | a live workspace or a selected project-free conversation is the subject, with no turn open to put it on hold. Holding releases its idle agent processes |
 | Mark as Unread / Mark as Read | | a live workspace is the subject |
 | Colour > None and ten colours | | a live workspace is the subject |
 | Archive Workspace | `⇧⌘⌫` | a live workspace is the subject |
@@ -188,6 +190,7 @@ only by trying it.
 | Copy Branch Name | yes | `⇧⌘C` |
 | Run Setup / Run Setup Again | yes | none |
 | Pin / Unpin | **no** | none |
+| Put on Hold / Take Off Hold | yes | `⇧⌘O` |
 | Mark as Read / Mark as Unread | **no** | none |
 | Colour > None and ten colours | **no** | none |
 | Rename | yes | none |

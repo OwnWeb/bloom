@@ -58,6 +58,7 @@ struct ComposerView: View {
     /// The style name this session is on, mirrored out of the store the way fast mode is. Neither
     /// has a column on `Session`, so neither can be read off the row the footer is drawn from.
     @State private var outputStyle = OutputStyle.defaultName
+    @State private var advisor = ChatAdvisor.appDefault
     /// Codex's context window for this chat, in tokens, or `CodexContextWindow.modelDefault`.
     /// Held here beside fast mode and the output style for the reason those two are: it is not a
     /// column on `Session`, so the composer is where the chat's copy of it lives.
@@ -67,6 +68,9 @@ struct ComposerView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if let model {
+                WorkspaceReferencesBand(model: model)
+            }
             if let destinationLabel {
                 ComposerDestinationStrip(
                     label: destinationLabel,
@@ -90,6 +94,12 @@ struct ComposerView: View {
             .help("Drag to resize. Double-click to fit the text.")
 
             ComposerPlansView(transcript: transcript, model: model, controls: controls)
+            ComposerShellModeHint(
+                draft: transcript.draft,
+                waitsForTurn: ShellCommand.waitsForTurn(
+                    isTurnRunning: transcript.isRunning, isAwaitingQuestion: transcript.isAwaitingPermission
+                )
+            )
             composer
         }
         // The chrome is whatever is left once the editor's share is taken off, so this settles on
@@ -113,7 +123,7 @@ struct ComposerView: View {
             let clearance = ceil(total) + ComposerLayout.bottomInset + ComposerLayout.textClearance
             if room.clearance != clearance { room.clearance = clearance }
         }
-        .frame(maxWidth: TranscriptLayout.conversationMeasure)
+        .chatReadingColumn()
         .padding(.horizontal, ComposerLayout.horizontalInset)
         .frame(maxWidth: .infinity, alignment: .center)
         .padding(.bottom, ComposerLayout.bottomInset)
@@ -135,6 +145,8 @@ struct ComposerView: View {
             mentionRoot: transcript.cwd,
             attachmentRoot: attachmentRoot,
             attachmentKey: transcript.session.id.rawValue,
+            slashCommandHomes: slashCommandHomes,
+            slashCommandAgent: transcript.session.agentKind,
             reviewComments: reviewComments,
             onRemoveReviewComment: remove(reviewComment:),
             onOpenReviewComment: open(reviewComment:),
@@ -146,12 +158,14 @@ struct ComposerView: View {
             onKey: handle(key:),
             onOpenAttachment: open(attachment:),
             onOpenCommand: open(commandPath:),
-            isFloating: true
+            isFloating: true,
+            accent: ShellCommand.isShellMode(transcript.draft) ? Palette.warning : nil
         ) { actions in
             ComposerFooterView(
                 controls: controls,
                 onChange: apply(controls:),
                 context: transcript.contextUsage,
+                loadContextBreakdown: transcript.contextBreakdown,
                 isRunning: transcript.isRunning,
                 queues: transcript.queuesNextMessage,
                 canSend: canSend,
@@ -175,7 +189,11 @@ struct ComposerView: View {
         .task(id: "planning:\(transcript.session.id):\(transcript.isRunning)") {
             if let store = app.store { await ComposerPlanningSupport.shared.refresh(from: store) }
         }
-        .onChange(of: transcript.draft) { _, _ in
+        .onChange(of: transcript.draft) { old, new in
+            if let spaced = ShellCommand.autoSpaced(from: old, to: new) {
+                transcript.draft = spaced
+                caret = (spaced as NSString).length
+            }
             scheduleDraftSave()
         }
         .onChange(of: transcript.composerFocusRequests) { _, _ in
@@ -227,7 +245,8 @@ struct ComposerView: View {
             isFastMode: isFastMode,
             outputStyle: outputStyle,
             codexContextWindow: codexContextWindow,
-            codexFastMode: codexFastMode
+            codexFastMode: codexFastMode,
+            advisor: advisor
         )
     }
 
@@ -309,6 +328,7 @@ struct ComposerView: View {
     /// Writes the footer's choices back where a conversation keeps them: the four that are columns
     /// go on the session row, and fast mode and the output style go in the store's key value table.
     private func apply(controls new: ComposerControls) {
+        app.rememberModelChoice(from: controls, to: new)
 
         if new.codexFastMode != codexFastMode {
             codexFastMode = new.codexFastMode
@@ -335,6 +355,16 @@ struct ComposerView: View {
                 // The default is stored as no row at all, so a session that was set back to it
                 // reads the same as one that was never asked. See `AgentRunner.refreshOutputStyle`.
                 let value = OutputStyle.isDefault(new.outputStyle) ? nil : new.outputStyle
+                Task { try? await store.setSetting(key, value) }
+            }
+        }
+
+        if new.advisor != advisor {
+            advisor = new.advisor
+            if let store = app.store {
+                // Stored as no row for Default, so a later change in Settings reaches this chat.
+                let key = ChatAdvisor.key(sessionID: transcript.session.id)
+                let value = new.advisor.storedValue
                 Task { try? await store.setSetting(key, value) }
             }
         }
@@ -465,6 +495,23 @@ struct ComposerView: View {
         guard canSend else { return }
         draftSaveTask?.cancel()
 
+        // Only here, Return or Send on the box. A message from another agent or from the bridge
+        // reaches `submit` without passing through this, and a quick prompt that would send a
+        // command stops short of it in `fire`, so a command only ever runs from a key press.
+        if let command = ShellCommand.command(in: transcript.draft) {
+            // An attachment is a backticked path in the draft, which a shell reads as a command to
+            // run and substitute. The chip hides that, so the draft is refused rather than run.
+            guard AttachmentDraft.parse(transcript.draft, paths: attachments.map(\.path)).paths.isEmpty else {
+                app.notice = BloomNotice(message: "A shell command cannot carry attachments. Type the path instead.")
+                return
+            }
+            guard transcript.runShellCommand(command) else { return }
+            transcript.draft = ""
+            caret = 0
+            saveDraftNow()
+            return
+        }
+
         if let question = SideConversation.question(in: transcript.draft) {
             guard canOpenSideConversation, let model else {
                 app.notice = BloomNotice(message: "Use /btw in a workspace chat to open a side conversation.")
@@ -579,6 +626,9 @@ struct ComposerView: View {
             // of being left behind under a turn that answered something else. The form's own line
             // says so before the switch is turned on.
             insert(prompt)
+            // A quick prompt's text can be rewritten by an agent through the bridge, so one that
+            // makes the draft a command is left in the box for its owner to run with Return.
+            guard !ShellCommand.isShellMode(transcript.draft) else { return }
             send()
         case .composeInNewChat:
             openChat(for: prompt, sending: false)
@@ -677,6 +727,18 @@ struct ComposerView: View {
         FileReview.open(path: attachment.path, in: model)
     }
 
+    /// The directories this chat's CLI reads, under the account its next launch would use.
+    private func slashCommandHomes() async -> SlashCommandHomes {
+        let session = transcript.session
+        var accountHome: String?
+        if let store = app.store, let profile = try? await store.accountForPreview(session: session) {
+            accountHome = store.agentAccountHome(profile)
+        }
+        return SlashCommandHomes(
+            kind: session.agentKind, accountHome: accountHome, environment: Shell.environment()
+        )
+    }
+
     /// Skill and command files use the same in-app file tab as attachments. Absolute paths are
     /// supported by the review pane for skills installed outside the current worktree.
     private func open(commandPath path: String) {
@@ -765,6 +827,7 @@ struct ComposerView: View {
         let storedContextWindow = CodexContextWindow.normalised(try? await store.setting(
             ComposerControls.contextWindowKey(sessionID: sessionID)
         ))
+        let storedAdvisor = ChatAdvisor(stored: try? await store.setting(ChatAdvisor.key(sessionID: sessionID)))
         // Checked before every write of the pane's state from here down. The pane is reused
         // across sessions, and an actor call does not stop for cancellation, so a switch made
         // while this task was reading used to let the OLD session's answers resume and land on
@@ -774,6 +837,7 @@ struct ComposerView: View {
         codexFastMode = storedCodexSpeed
         outputStyle = storedStyle
         codexContextWindow = storedContextWindow
+        advisor = storedAdvisor
 
         // The marker is what separates "never opened" from "opened and left alone", which the
         // column values cannot express: a session created with the built-in defaults looks exactly
@@ -783,7 +847,9 @@ struct ComposerView: View {
         let wasPrepared = (try? await store.setting(appliedKey)) == "1"
         guard !wasPrepared, transcript.session.agentSessionID == nil else { return }
 
-        let appDefaults = await AppDefaults.loadForNewSessions(from: store)
+        let appDefaults = await AppDefaults.loadForNewSessions(
+            from: store, models: ComposerModelCatalog.shared.models
+        )
 
         // Off the main actor because it reads up to six files from disk.
         var repoSettings = RepoSettings()
@@ -792,12 +858,14 @@ struct ComposerView: View {
             repoSettings = await Task.detached(priority: .utility) {
                 SettingsLoader.load(repo: path)
             }.value
+            repoSettings = (try? await store.applyingProjectAgentDefaults(
+                to: repoSettings, for: repo.id
+            )) ?? repoSettings
         }
         guard !Task.isCancelled else { return }
 
-        // A chat with no worktree does not inherit the owner's permission mode, and that is the
-        // whole of decision two: the default is Full access, and this is the one conversation in
-        // Bloom that sits above every project. See `ComposerDefaults.resolve`.
+        // Ask Bloom uses the same permission preference as workspace chats. Its working directory
+        // and the permission menu explain the wider reach a mode may have without a worktree.
         let resolved = ComposerDefaults.resolve(
             repo: repoSettings,
             app: appDefaults,

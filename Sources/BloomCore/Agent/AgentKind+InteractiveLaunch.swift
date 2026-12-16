@@ -10,12 +10,14 @@ public extension AgentKind {
         permissionMode: PermissionMode? = nil,
         resuming: String? = nil,
         base: URL? = nil,
-        bridge: BridgeHandle? = nil
+        bridge: BridgeHandle? = nil,
+        accountHome: String? = nil,
+        advisor: AdvisorLaunch = .consult(.inherit)
     ) throws -> String? {
         guard let script = interactiveCommand(
             directory: directory, prompt: prompt, sessionID: sessionID,
             model: model, effort: effort, permissionMode: permissionMode,
-            resuming: resuming, bridge: bridge
+            resuming: resuming, bridge: bridge, accountHome: accountHome, advisor: advisor
         ) else { return nil }
         let folder = try Self.interactiveLaunchDirectory(sessionID: sessionID, base: base)
         let file = folder.appendingPathComponent(resuming == nil ? "start.sh" : "resume.sh")

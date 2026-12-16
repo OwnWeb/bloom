@@ -21,6 +21,21 @@ extension Store {
         }
     }
 
+    /// Lets transcript sizes be read without reading transcripts. `archivedFootprints` sums
+    /// `length(payload)` per session and `archivedImageWeights` filters on `kind` and the length,
+    /// both out of this index alone. Without it the sum visited every message row, which on a
+    /// 5.4 GB database with a million messages measured 4.5 s warm and 10.8 s cold, with the store
+    /// actor answering nothing else.
+    ///
+    /// On every open rather than as a numbered migration, because an index changes no query's
+    /// answer and a numbered step would stamp the database past every build without it, which
+    /// then refuses to open it. Building it reads the table once, on the first open that lacks it.
+    nonisolated static func addMessageSizeIndex(_ db: SQLiteDatabase) throws {
+        try db.execute(
+            "CREATE INDEX IF NOT EXISTS messages_session_size ON messages(session_id, kind, length(payload));"
+        )
+    }
+
     // MARK: - Migrations
 
     /// What a migration refuses to finish over.
@@ -62,6 +77,15 @@ extension Store {
     /// only what is genuinely missing. It is deliberately a short list: the columns whose absence
     /// stops the app dead rather than every column the schema has. A migration is still where a
     /// change is written; this is the belt under it.
+    /// The `workspaces.kind` column, shared by its migration and by `repairSchema`.
+    nonisolated static let workspaceKindColumn =
+        "ALTER TABLE workspaces ADD COLUMN kind TEXT NOT NULL DEFAULT 'worktree';"
+
+    /// At most one live project checkout per project. See `WorkspaceKind.liveProjectCheckout`.
+    nonisolated static let oneProjectCheckoutIndex =
+        "CREATE UNIQUE INDEX IF NOT EXISTS workspaces_one_project_checkout ON workspaces(repo_id) "
+            + "WHERE kind = 'project_checkout' AND state = 'active';"
+
     private nonisolated static func repairSchema(_ db: SQLiteDatabase) throws {
         let required: [(table: String, column: String, add: String, index: String?)] = [
             (
@@ -89,6 +113,14 @@ extension Store {
                 "ALTER TABLE review_comments ADD COLUMN span INTEGER NOT NULL DEFAULT 1;",
                 nil
             ),
+            ("workspaces", "kind", Self.workspaceKindColumn, Self.oneProjectCheckoutIndex),
+            // `upsert` names it, so a database missing it cannot save a workspace at all.
+            (
+                "workspaces", "on_hold",
+                "ALTER TABLE workspaces ADD COLUMN on_hold INTEGER NOT NULL DEFAULT 0;",
+                nil
+            ),
+            ("workspaces", "on_hold_at", "ALTER TABLE workspaces ADD COLUMN on_hold_at REAL;", nil),
         ]
 
         for wanted in required {
@@ -513,8 +545,9 @@ extension Store {
             // makes "a message exists but is not searchable" a state the database cannot be in.
             // The DELETE is a trigger, because deleting by rowid needs no Swift at all and
             // archiving a workspace removes its messages through a foreign key cascade that no
-            // Swift of Bloom's is on the stack for. There is no UPDATE trigger because a message
-            // row`s payload is never rewritten; only `seq` is, by the migration above.
+            // Swift of Bloom's is on the stack for. There is no UPDATE trigger because the one
+            // place a payload is rewritten, `stripImages`, indexes the row again itself; `seq`
+            // is rewritten too, by the migration above, and is not indexed.
             //
             // `porter` on top of `unicode61` so that searching for "worked" finds "working". The
             // stemmer is applied to the query as well as the text, so the two always agree.
@@ -1026,6 +1059,93 @@ extension Store {
             // the same two columns as messages_session. Keeping both writes two B-trees for every
             // message, while every read can use messages_session_seq.
             sql("DROP INDEX IF EXISTS messages_session;"),
+
+            // Whether a workspace is a worktree or the project's own checkout. See
+            // `WorkspaceKind`, which says why this is stated rather than read off the path.
+            //
+            // Every existing row is a worktree, because nothing else could be made until now, so
+            // the default is the backfill. The index is the "at most one live project checkout
+            // per project" rule held where two racing creates cannot both get past it; archived
+            // rows are outside it, so a checkout can be archived and taken up again.
+            //
+            // Also in `repairSchema`, because `upsert` names the column and a database stamped
+            // past this step without it could create no workspace at all.
+            { db in
+                let names = Set(
+                    try db.query("PRAGMA table_info(workspaces);").compactMap { $0.string("name") }
+                )
+                if !names.contains("kind") {
+                    try db.execute(Self.workspaceKindColumn)
+                }
+                try db.execute(Self.oneProjectCheckoutIndex)
+            },
+
+            // A workspace set aside while somebody else has the next move. See `Workspace.onHold`.
+            { db in
+                let names = Set(
+                    try db.query("PRAGMA table_info(workspaces);").compactMap { $0.string("name") }
+                )
+                if !names.contains("on_hold") {
+                    try db.execute(
+                        "ALTER TABLE workspaces ADD COLUMN on_hold INTEGER NOT NULL DEFAULT 0;"
+                    )
+                }
+            },
+
+            // When a workspace went on hold, for On hold's most recent first order.
+            { db in
+                let names = Set(
+                    try db.query("PRAGMA table_info(workspaces);").compactMap { $0.string("name") }
+                )
+                if !names.contains("on_hold_at") {
+                    try db.execute("ALTER TABLE workspaces ADD COLUMN on_hold_at REAL;")
+                }
+            },
+
+            // Links a workspace's work keeps pointing at. See `WorkspaceReference`. Its own table,
+            // like `workspace_notes`, so an agent's write cannot race the workspace row's writers.
+            sql("""
+            CREATE TABLE IF NOT EXISTS workspace_references (
+                id TEXT PRIMARY KEY,
+                workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                url TEXT,
+                detail TEXT NOT NULL DEFAULT '',
+                dedup_key TEXT NOT NULL,
+                source TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS workspace_references_key
+                ON workspace_references(workspace_id, dedup_key);
+            """),
+
+            // A removed reference is kept until restored or pruned. Guarded: `ADD COLUMN` has no
+            // `IF NOT EXISTS`, and the store's tests replay migrations.
+            { db in
+                let names = Set(
+                    try db.query("PRAGMA table_info(workspace_references);").compactMap { $0.string("name") }
+                )
+                if !names.contains("removed_at") {
+                    try db.execute("ALTER TABLE workspace_references ADD COLUMN removed_at REAL;")
+                }
+                if !names.contains("removed_by") {
+                    try db.execute("ALTER TABLE workspace_references ADD COLUMN removed_by TEXT;")
+                }
+            },
+
+            // The owner's order for the band. Zero for existing rows, which then keep kind order.
+            { db in
+                let names = Set(
+                    try db.query("PRAGMA table_info(workspace_references);").compactMap { $0.string("name") }
+                )
+                if !names.contains("sort_order") {
+                    try db.execute(
+                        "ALTER TABLE workspace_references ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0;"
+                    )
+                }
+            },
         ]
 
         let current = Int(try db.readUserVersion())

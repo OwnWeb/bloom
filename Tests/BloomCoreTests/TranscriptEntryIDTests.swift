@@ -29,6 +29,7 @@ struct TranscriptEntryIDTests {
         #expect(TranscriptEntryID.streaming.redrawsItself)
         #expect(TranscriptEntryID.setup.redrawsItself)
         #expect(TranscriptEntryID.sending.redrawsItself)
+        #expect(TranscriptEntryID.shellRun.redrawsItself)
         #expect(TranscriptEntryID.pending(DeliveryID("d1")).redrawsItself)
     }
 
@@ -41,6 +42,8 @@ struct TranscriptEntryIDTests {
     func aFoldDoesNotRedrawItself() {
         #expect(!TranscriptEntryID.fold(41).redrawsItself)
         #expect(TranscriptEntryID.fold(41).seq == nil)
+        #expect(!TranscriptEntryID.turnFold(41).redrawsItself)
+        #expect(TranscriptEntryID.turnFold(41).seq == nil)
     }
 
     /// This used to read "redrawing itself is exactly having no sequence number", and `fold` is
@@ -48,7 +51,7 @@ struct TranscriptEntryIDTests {
     @Test("every entry that names a stored row draws only what its key says")
     func rowsDoNotRedrawThemselves() {
         let ids: [TranscriptEntryID] = [
-            .setup, .row(7), .fold(7), .sending, .streaming,
+            .setup, .row(7), .fold(7), .turnFold(7), .sending, .streaming,
             .pending(DeliveryID("d2")),
         ]
         for id in ids where id.seq != nil {
@@ -63,5 +66,28 @@ struct TranscriptEntryIDTests {
     func aFoldIsNotItsFirstRow() {
         #expect(TranscriptEntryID.fold(12) != TranscriptEntryID.row(12))
         #expect(TranscriptEntryID.fold(12).description == "fold.12")
+        #expect(TranscriptEntryID.turnFold(12) != TranscriptEntryID.fold(12))
+        #expect(TranscriptEntryID.turnFold(12).description == "turnFold.12")
+    }
+
+    @Test("scroll anchors retain answer parts and exclude live or folded entries")
+    func scrollPlaces() {
+        #expect(TranscriptEntryID.row(7).scrollPlace == TranscriptSelection.Place(seq: 7))
+        #expect(TranscriptEntryID.answerPart(seq: 7, part: 8).scrollPlace == TranscriptSelection.Place(seq: 7, part: 8))
+        let decorations: [TranscriptEntryID] = [.setup, .streaming, .sending, .fold(7), .turnFold(7), .bottomSpacing]
+        for id in decorations {
+            #expect(id.scrollPlace == nil)
+        }
+    }
+
+    @Test("an answer's parts sit between its row and the next one in reading order")
+    func answerPartsReadInOrder() throws {
+        let row = try #require(TranscriptEntryID.row(7).selectionPlace)
+        let second = try #require(TranscriptEntryID.answerPart(seq: 7, part: 1).selectionPlace)
+        let third = try #require(TranscriptEntryID.answerPart(seq: 7, part: 2).selectionPlace)
+        let next = try #require(TranscriptEntryID.row(8).selectionPlace)
+        #expect(row < second && second < third && third < next)
+        #expect(TranscriptEntryID.answerPart(seq: 7, part: 1).seq == nil)
+        #expect(TranscriptEntryID.turnFold(7).selectionPlace == nil)
     }
 }

@@ -7,6 +7,7 @@ struct BloomApp: App {
 
     init() {
         #if DEBUG
+        if WorkspaceLinkSnapshots.isRequested { WorkspaceLinkSnapshots.runAndExit() }
         if SourceEditorProbe.isRequested { SourceEditorProbe.runAndExit() }
         if AppChromeProbe.isRequested { AppChromeProbe.runAndExit() }
         if ComposerInputProbe.isRequested { ComposerInputProbe.runAndExit() }
@@ -83,7 +84,9 @@ struct BloomApp: App {
         // resize. It is how somebody finally watches the transcript go blank. See `ComposerProbe`.
         if ComposerProbe.isRequested { ComposerProbe.schedule() }
         if TranscriptLayoutProbe.isRequested { TranscriptLayoutProbe.schedule() }
+        if TranscriptAppendProbe.isRequested { TranscriptAppendProbe.schedule() }
         if CommentFocusProbe.isRequested { CommentFocusProbe.schedule() }
+        if QuestionFocusProbe.isRequested { QuestionFocusProbe.schedule() }
         if MessageArrivalProbe.isRequested { MessageArrivalProbe.schedule() }
         if ArchiveFailureProbe.isRequested { ArchiveFailureProbe.schedule() }
         if StreamingRenderingProbe.isRequested { StreamingRenderingProbe.schedule() }
@@ -112,6 +115,11 @@ struct BloomApp: App {
         #if DEBUG
         if MenuProbe.isRequested { MenuProbe.schedule() }
         if MenuActionProbe.isRequested { MenuActionProbe.schedule() }
+        // `Bloom --teardown-probe <out.json>` leaves Home while the window is in live resize,
+        // which is the AttributeGraph abort `HomePresence` exists to stop. See `TeardownProbe`.
+        if TeardownProbe.isRequested { TeardownProbe.schedule() }
+        if HostDepthProbe.isRequested { HostDepthProbe.schedule() }
+        if ComposerHostProbe.isRequested { ComposerHostProbe.schedule() }
         #endif
         Log.launchStep("app initialised")
     }

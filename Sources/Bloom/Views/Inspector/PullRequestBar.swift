@@ -38,7 +38,7 @@ struct PullRequestBar: View {
     @State private var isVisible = false
 
     /// Where an answer goes. Set here, drawn in the column: see the note on the type.
-    private var report: PullRequestNotice? {
+    private var report: PaneNoticeContent? {
         get { model.pullRequestNotice }
         nonmutating set { model.pullRequestNotice = newValue }
     }
@@ -93,7 +93,9 @@ struct PullRequestBar: View {
 
     @ViewBuilder
     private var content: some View {
-        if let pullRequest = model.pullRequest {
+        if !model.workspace.kind.hasPullRequests {
+            ProjectCheckoutBand(branch: model.workspace.branch)
+        } else if let pullRequest = model.pullRequest {
             PullRequestSummary(
                 pullRequest: pullRequest,
                 baseBranch: model.workspace.baseBranch,
@@ -102,11 +104,14 @@ struct PullRequestBar: View {
                 isWorking: isWorking,
                 branchActions: branchActions,
                 mergeMethod: model.mergeMethod,
+                mergeExecution: model.mergeExecution,
                 onChooseMergeMethod: chooseMergeMethod,
+                onChooseMergeExecution: { model.chooseMergeExecution($0) },
                 onMerge: merge,
                 onMarkReadyForReview: { markReadyForReview(pullRequest) },
                 onPush: push,
                 onFixConflicts: { fixConflicts(on: pullRequest) },
+                onRebase: { rebase(pullRequest) },
                 onContinue: { carryOn(after: pullRequest) },
                 onArchive: archive,
                 archiveRequest: $pendingArchive,
@@ -114,12 +119,14 @@ struct PullRequestBar: View {
             )
         } else {
             PullRequestCreator(
+                model: model,
                 branch: model.workspace.branch,
                 baseBranch: model.workspace.baseBranch,
                 isWorking: isWorking || model.isLoadingPullRequest,
                 branchActions: branchActions,
                 worktree: model.workspace.path,
                 github: model.gitHubReadiness,
+                forge: model.forge,
                 hasChanges: hasChanges,
                 hasReadChanges: model.hasReadChanges,
                 continued: model.continued,
@@ -151,6 +158,8 @@ struct PullRequestBar: View {
     }
 
     private func poll() async {
+        // Nothing to poll for over the project's own checkout. See `ProjectCheckoutBand`.
+        guard model.workspace.kind.hasPullRequests else { return }
         // The first pass is an arrival rather than a poll, and it is allowed a recent answer.
         // This runs on `.task(id:)`, so it used to send two gh calls to GitHub every time the
         // window landed on a workspace, including landing back on one it had left four seconds
@@ -160,6 +169,7 @@ struct PullRequestBar: View {
         // project and not to this workspace: picking Rebase in one of a project's worktrees has
         // to be what the band says in the next one, and switching workspace is what starts this.
         await model.loadMergeMethod()
+        await model.loadMergeExecution()
 
         var maxAge = PullRequestPolling.arrivalMaxAge
         while !Task.isCancelled {
@@ -169,18 +179,34 @@ struct PullRequestBar: View {
         }
     }
 
-    /// Creation is the agent's job: it pushes, writes the description and calls `gh` with the
-    /// project's own conventions in context. Bloom only composes the turn.
-    private func createPullRequest() {
+    /// The agent route composes a turn. The direct route commits and publishes in BloomCore.
+    private func createPullRequest(_ route: PullRequestCreationRoute) {
         isWorking = true
         report = nil
 
         Task {
             defer { isWorking = false }
-            if let refusal = await model.requestPullRequest() {
-                report = PullRequestNotice(
-                    tone: .info, title: "Nothing was sent", message: refusal
-                )
+            switch route {
+            case .agent:
+                if let refusal = await model.requestPullRequest() {
+                    report = PaneNoticeContent(
+                        tone: .info, title: "Nothing was sent", message: refusal
+                    )
+                }
+            case .direct:
+                do {
+                    let created = try await model.createPullRequestDirectly()
+                    let forge = created.forge
+                    report = PaneNoticeContent(
+                        tone: .info, title: "\(forge.titledRequest) created",
+                        message: "Opened \(forge.reference(created.number)) on \(forge.name)."
+                    )
+                } catch {
+                    report = PaneNoticeContent(
+                        tone: .failure, title: "Could not create the \(model.forge.request)",
+                        message: String(describing: error)
+                    )
+                }
             }
         }
     }
@@ -195,7 +221,7 @@ struct PullRequestBar: View {
             do {
                 try await model.markReadyForReview(pullRequest)
             } catch {
-                report = PullRequestNotice(
+                report = PaneNoticeContent(
                     tone: .failure, title: "Could not mark ready for review",
                     message: String(describing: error)
                 )
@@ -215,7 +241,7 @@ struct PullRequestBar: View {
         Task {
             defer { isWorking = false }
             if let refusal = await model.requestPush() {
-                report = PullRequestNotice(
+                report = PaneNoticeContent(
                     tone: .info, title: "Nothing was sent", message: refusal
                 )
             }
@@ -240,9 +266,22 @@ struct PullRequestBar: View {
         Task {
             defer { isWorking = false }
             if let refusal = await model.requestFixConflicts(pullRequest) {
-                report = PullRequestNotice(
+                report = PaneNoticeContent(
                     tone: .info, title: "Nothing was sent", message: refusal
                 )
+            }
+        }
+    }
+
+    /// Hands GitLab's rebase to the agent, the way Fix merge conflicts hands over a conflict.
+    private func rebase(_ pullRequest: PullRequest) {
+        isWorking = true
+        report = nil
+
+        Task {
+            defer { isWorking = false }
+            if let refusal = await model.requestRebase(pullRequest) {
+                report = PaneNoticeContent(tone: .info, title: "Nothing was sent", message: refusal)
             }
         }
     }
@@ -267,11 +306,11 @@ struct PullRequestBar: View {
             case .continued:
                 break
             case .refused(let refusal):
-                report = PullRequestNotice(
+                report = PaneNoticeContent(
                     tone: .info, title: "Nothing was changed", message: refusal.sentence
                 )
             case .failed(let reason):
-                report = PullRequestNotice(
+                report = PaneNoticeContent(
                     tone: .failure,
                     title: "Could not continue",
                     // The reassurance used to be appended here, which read as a contradiction
@@ -304,28 +343,49 @@ struct PullRequestBar: View {
         pendingArchive = request
     }
 
-    /// Hands the merge to the agent, the same way Create pull request and Commit and push do.
-    ///
-    /// Nothing here runs `gh`, and that is the change this whole file was rewritten for. Bloom used
-    /// to merge over the network from this function and report the outcome into a notice, which
-    /// left it with one thing to say about the case that happens most: GitHub refused, and the
-    /// person needed a conversation rather than a red box. Now the request goes down the composer's
-    /// own path, the commands run in the transcript under the permission mode the person set, and
-    /// the strip notices the merge on its next refresh like any other change on GitHub.
-    ///
-    /// So there is nothing to report here on success. What used to be a `WorkspaceEvent` row is
-    /// now the turn itself, a few points to the left, said in the agent's own words.
-    private func merge(_ method: GitHub.MergeMethod) {
+    /// The confirmation chose how to execute the merge. The direct path stays in the model,
+    /// keeping subprocesses out of the view and reporting gh's or glab's answer beside the inspector.
+    private func merge(_ method: GitHub.MergeMethod, execution: MergeExecution, squashMessage: SquashCommitMessage?) {
         guard let pullRequest = model.pullRequest else { return }
         isWorking = true
         report = nil
 
         Task {
             defer { isWorking = false }
-            if let refusal = await model.requestMerge(pullRequest, method: method) {
-                report = PullRequestNotice(
-                    tone: .info, title: "Nothing was sent", message: refusal
-                )
+            switch execution {
+            case .agent:
+                if let refusal = await model.requestMerge(pullRequest, method: method, squashMessage: squashMessage) {
+                    report = PaneNoticeContent(
+                        tone: .info, title: "Nothing was sent", message: refusal
+                    )
+                }
+            case .direct:
+                do {
+                    let outcome = try await model.mergePullRequestDirectly(
+                        pullRequest, method: method, squashMessage: squashMessage
+                    )
+                    let forge = pullRequest.forge
+                    let reference = forge.reference(pullRequest.number)
+                    let message: String
+                    switch outcome {
+                    case .merged:
+                        message = "\(reference) merged. Bloom did not delete the branch or change this checkout."
+                    case .acceptedButOpen:
+                        message = "\(reference) is still open, possibly waiting in a merge queue."
+                    case .acceptedUnverified:
+                        message = "\(forge.cli) accepted the command, but Bloom could not verify \(reference)'s final status."
+                    }
+                    report = PaneNoticeContent(
+                        tone: .info,
+                        title: outcome == .merged ? "Merged on \(forge.name)" : "\(forge.name) accepted the merge",
+                        message: message
+                    )
+                } catch {
+                    report = PaneNoticeContent(
+                        tone: .failure, title: "Could not merge on \(pullRequest.forge.name)",
+                        message: String(describing: error)
+                    )
+                }
             }
         }
     }

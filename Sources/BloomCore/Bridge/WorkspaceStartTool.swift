@@ -37,6 +37,8 @@ public struct AgentWorkspaceOrder: Sendable, Hashable {
     public let model: String?
     /// An exact reasoning effort id, or nil to inherit the calling session or Bloom's default.
     public let effort: String?
+    /// Nil uses the app's preference for where new chats open.
+    public let terminalChat: Bool?
 
     /// What the worktree is cut from, or nil for the project's default. Nil for a checkout too,
     /// which brings its own base.
@@ -48,7 +50,8 @@ public struct AgentWorkspaceOrder: Sendable, Hashable {
         source: AgentStartSource = .newBranch(from: nil),
         agent: AgentKind? = nil,
         model: String? = nil,
-        effort: String? = nil
+        effort: String? = nil,
+        terminalChat: Bool? = nil
     ) {
         self.prompt = prompt
         self.name = name
@@ -56,6 +59,11 @@ public struct AgentWorkspaceOrder: Sendable, Hashable {
         self.agent = agent
         self.model = model
         self.effort = effort
+        self.terminalChat = terminalChat
+    }
+
+    public func startMode(defaultTerminalChat: Bool, agent: AgentKind) -> WorkspaceStartMode {
+        .chat(usesCLI: terminalChat ?? defaultTerminalChat, agent: agent)
     }
 }
 
@@ -69,12 +77,14 @@ public struct StartedWorkspaceSummary: Sendable, Hashable {
     public let name: String
     public let branch: String
     public let path: String
+    public let terminalChat: Bool
 
-    public init(workspaceID: WorkspaceID, name: String, branch: String, path: String) {
+    public init(workspaceID: WorkspaceID, name: String, branch: String, path: String, terminalChat: Bool = false) {
         self.workspaceID = workspaceID
         self.name = name
         self.branch = branch
         self.path = path
+        self.terminalChat = terminalChat
     }
 }
 
@@ -129,6 +139,7 @@ extension AgentWorkspaceOrder {
         ]
         if let model { parts.append(model) }
         if let effort { parts.append(effort) }
+        if let terminalChat { parts += ["terminal_chat", terminalChat ? "true" : "false"] }
         let material = parts.joined(separator: "\u{0}")
 
         let digest = SHA256.hash(data: Data(material.utf8))
@@ -211,17 +222,26 @@ public typealias PullRequestCheckoutResolving =
 /// The argument that two identical asks a minute apart from a person are two asks is an argument
 /// about the Create sheet, where each of them is a press; here neither of them is.
 public struct WorkspaceStartTool: BridgeToolHandling {
+    private let preferences: WorkspaceStartPreferences
     private let start: WorkspaceStarting
     private let resolvePullRequest: PullRequestCheckoutResolving
+    /// How a `project_checkout` call reaches a project checkout that already exists: as a new chat
+    /// in it, through the same door `chat_create` uses, so the window's runner and tabs know about
+    /// it. Nil refuses such a call, which only a test that does not care would leave it.
+    private let addChat: ChatCreating?
 
     public init(
+        preferences: WorkspaceStartPreferences = .init(),
         start: @escaping WorkspaceStarting,
         resolvePullRequest: @escaping PullRequestCheckoutResolving = {
             await WorkspaceCheckoutResolver.resolve($0, repoPath: $1)
-        }
+        },
+        addChat: ChatCreating? = nil
     ) {
+        self.preferences = preferences
         self.start = start
         self.resolvePullRequest = resolvePullRequest
+        self.addChat = addChat
     }
 
     public let roles: Set<BridgeRole> = [.workspace, .owner]
@@ -234,10 +254,9 @@ public struct WorkspaceStartTool: BridgeToolHandling {
 
             Name the project to start it in with 'project', giving the name or the path that \
             project_list reports. Bloom only starts workspaces in repositories it already has, so \
-            a project that is not on that list has to be registered with project_add first, which \
-            only the owner can do. If you are \
-            yourself running inside a Bloom workspace, leave 'project' out to start it in the \
-            project you are already in, or name another project to hand the work to that \
+            a project that is not on that list has to be registered with project_add first. \
+            If you are yourself running inside a Bloom workspace, leave 'project' out to start \
+            it in the project you are already in, or name another project to hand the work to that \
             repository instead. The new workspace is still counted as one you started.
 
             Use it when a task splits into parts that do not need to see each other's edits, and \
@@ -262,16 +281,33 @@ public struct WorkspaceStartTool: BridgeToolHandling {
             identity so the Changes, Checks and Merge controls refer to that pull request. Do not \
             create a review branch with base_branch for this purpose.
 
-            Name only one of base_branch, existing_branch or pull_request.
+            From the owner's own client only, 'project_checkout: true' works in the project's own \
+            folder instead of a worktree, on whatever branch it has checked out, with no new branch \
+            and no setup. Each project has one such workspace: when it already exists, the prompt \
+            starts a new chat in it rather than a second workspace. Changes made there are the \
+            owner's real working copy, so use it only when the owner asked for work in the \
+            project itself.
+
+            Name only one of base_branch, existing_branch, pull_request or project_checkout.
 
             'model' and 'effort' are optional. Leave either out to inherit the calling chat's \
             setting, or Bloom's default when the caller has no chat. An explicit effort must be \
             one the selected model supports.
 
+            'terminal_chat' is optional and defaults to the app's "Open new chats in" setting. \
+            When true, Claude Code and Codex open in a visible CLI terminal with the task as \
+            their opening prompt. Other agents open in Bloom chat. workspace_say cannot deliver \
+            messages to a CLI chat, and notify_when_done does not report its completion. Use \
+            terminal_chat: false when you need either.
+
             It returns as soon as the workspace exists, not when its work is done. The new agent \
             starts on its own and keeps running while you carry on. There is no way to wait for \
             it from here, so do not ask for one and then sit idle: say what you started and get on \
             with your own work.
+
+            The answer's 'link' opens the new workspace in Bloom. Put it in your reply, as a \
+            markdown link such as [the new workspace](link), and the owner can click straight to \
+            it. chat_create, chat_list and workspace_list answer with the same kind of link.
 
             Pass notify_when_done: true to have Bloom tell this chat once, by itself, when the new \
             agent's first turn comes to rest: finished (with its last message), failed (with the \
@@ -334,6 +370,15 @@ public struct WorkspaceStartTool: BridgeToolHandling {
                             + "existing_branch."
                     ),
                 ]),
+                "project_checkout": .object([
+                    "type": .string("boolean"),
+                    "description": .string(
+                        "Work in the project's own folder on the branch it is on, instead of a "
+                            + "worktree. Owner's client only. If the project already has its "
+                            + "project checkout workspace, the prompt starts a new chat there. Do "
+                            + "not combine it with base_branch, existing_branch or pull_request."
+                    ),
+                ]),
                 "agent": .object([
                     "type": .string("string"),
                     "enum": .array(AgentKind.runnable.map { .string($0.rawValue) }),
@@ -360,11 +405,20 @@ public struct WorkspaceStartTool: BridgeToolHandling {
                             + "caller has no chat."
                     ),
                 ]),
+                "terminal_chat": .object([
+                    "type": .string("boolean"),
+                    "description": .string(
+                        "Open Claude Code or Codex in a CLI terminal with the task as its opening "
+                            + "prompt. Omit it to use the app's Open new chats in setting. "
+                            + "workspace_say and notify_when_done do not reach CLI chats."
+                    ),
+                ]),
                 WorkspaceDoneWatch.argument: .object([
                     "type": .string("boolean"),
                     "description": .string(
                         "Have Bloom tell this chat once when the new agent's first turn comes to "
-                            + "rest: finished, failed, or waiting on the owner. Defaults to false."
+                            + "rest: finished, failed, or waiting on the owner. Defaults to false. "
+                            + "Does not report completion of a CLI chat."
                     ),
                 ]),
             ]),
@@ -394,6 +448,13 @@ public struct WorkspaceStartTool: BridgeToolHandling {
             )
         }
 
+        let terminalChat: Bool?
+        switch request.param("terminal_chat") {
+        case nil, .null: terminalChat = nil
+        case .bool(let value): terminalChat = value
+        default: return .failure("'terminal_chat' must be true or false.")
+        }
+
         // The project is resolved here rather than only on the happy path, because it is what
         // makes a failed start explicable: `WorkspaceStartTrouble` needs the repository's name,
         // its path and the branch a call that named none would have been cut from. It is also what
@@ -416,10 +477,23 @@ public struct WorkspaceStartTool: BridgeToolHandling {
         switch AgentStartRequest.read(
             baseBranch: filled(request.param("base_branch")),
             existingBranch: filled(request.param("existing_branch")),
-            pullRequest: filled(request.param("pull_request"))
+            pullRequest: filled(request.param("pull_request")),
+            projectCheckout: WorkspaceDoneWatch.isRequested(request.param("project_checkout"))
         ) {
         case .refused(let sentence):
             return .failure(sentence)
+        case .projectCheckout:
+            // The owner's own folder, its real branch and the database it develops against. A
+            // workspace agent is held to its own worktree everywhere else, and handing work to
+            // the owner's checkout is the one move out of it this tool will not make.
+            guard identity.role == .owner else {
+                return .failure(
+                    "project_checkout works in the owner's own project folder, so only the owner's "
+                        + "client may ask for it. From a workspace, use base_branch or "
+                        + "existing_branch to start a worktree instead."
+                )
+            }
+            source = .projectCheckout
         case .newBranch(let ref):
             source = .newBranch(from: ref)
         case .existingBranch(let named):
@@ -447,7 +521,8 @@ public struct WorkspaceStartTool: BridgeToolHandling {
             source: source,
             agent: agent,
             model: filled(request.param("model")),
-            effort: filled(request.param("effort"))
+            effort: filled(request.param("effort")),
+            terminalChat: terminalChat
         )
         let origin = origin(of: order, project: project, parent: parent)
 
@@ -456,6 +531,7 @@ public struct WorkspaceStartTool: BridgeToolHandling {
                 if let existing = try await alreadyStarted(spawnID: spawnID, store: store) {
                     return .json(.object([
                         "workspace_id": .string(existing.id.rawValue),
+                        "link": .string(WorkspaceLink.address(workspace: existing.id)),
                         "name": .string(existing.name),
                         "branch": .string(existing.branch),
                         "path": .string(existing.path),
@@ -469,6 +545,17 @@ public struct WorkspaceStartTool: BridgeToolHandling {
                 return .failure(
                     "Bloom could not check for a repeat of this call: \(error.readableMessage)"
                 )
+            }
+        }
+
+        // A project checkout that already exists gets a chat, not a second workspace, and costs
+        // no allowance: no row and no disk are spent. After the dedup of a call that created the
+        // workspace, so a retry of that one still answers `already_started`.
+        if order.source == .projectCheckout {
+            if let answer = await chatInLiveProjectCheckout(
+                of: project, order: order, spawnID: origin.spawnToolUseID, store: store
+            ) {
+                return answer
             }
         }
 
@@ -492,21 +579,26 @@ public struct WorkspaceStartTool: BridgeToolHandling {
             var note = startedNote(for: identity.role, notifying: false)
             var notifying = false
             if wantsNotice {
-                switch await watch(started, from: identity, store: store) {
-                case .watching:
-                    notifying = true
-                    note = startedNote(for: identity.role, notifying: true)
-                case .noChat:
-                    note += " notify_when_done was ignored: this connection is not a chat in a "
-                        + "Bloom workspace, so there is nowhere to deliver the notice."
-                case .failed(let reason):
-                    note += " Bloom could not record notify_when_done, so it will not tell you when "
-                        + "the new agent is done: \(reason)"
+                if started.terminalChat {
+                    note += " notify_when_done was ignored: Bloom cannot report completion of a CLI chat."
+                } else {
+                    switch await watch(started, from: identity, store: store) {
+                    case .watching:
+                        notifying = true
+                        note = startedNote(for: identity.role, notifying: true)
+                    case .noChat:
+                        note += " notify_when_done was ignored: this connection is not a chat in a "
+                            + "Bloom workspace, so there is nowhere to deliver the notice."
+                    case .failed(let reason):
+                        note += " Bloom could not record notify_when_done, so it will not tell you when "
+                            + "the new agent is done: \(reason)"
+                    }
                 }
             }
 
             return .json(.object([
                 "workspace_id": .string(started.workspaceID.rawValue),
+                "link": .string(WorkspaceLink.address(workspace: started.workspaceID)),
                 "name": .string(started.name),
                 "branch": .string(started.branch),
                 "path": .string(started.path),
@@ -515,6 +607,13 @@ public struct WorkspaceStartTool: BridgeToolHandling {
                 "note": .string(note),
             ]))
         } catch {
+            // Two calls raced and the other one made the project checkout first. The answer is
+            // the one this call would have had a moment later: a chat in it.
+            if error is ProjectCheckoutTaken, let answer = await chatInLiveProjectCheckout(
+                of: project, order: order, spawnID: origin.spawnToolUseID, store: store
+            ) {
+                return answer
+            }
             let trouble = await WorkspaceStartTrouble.diagnose(
                 error,
                 project: project.name,
@@ -666,7 +765,9 @@ public struct WorkspaceStartTool: BridgeToolHandling {
     func overAllowance(
         _ origin: WorkspaceOrigin, store: Store, now: Date = Date()
     ) async throws -> String? {
-        let allowance = WorkspaceStartAllowance.of(origin)
+        let allowance = WorkspaceStartAllowance.of(
+            origin, maximumChildren: preferences.maximumChildren
+        )
 
         switch allowance {
         case .unlimited:
@@ -738,6 +839,65 @@ public struct WorkspaceStartTool: BridgeToolHandling {
 
     /// The workspace an earlier run of this same call produced, if there is one and it is still
     /// here. An archived one does not count: asking again after archiving is asking again.
+    /// The answer to a `project_checkout` call when the project already has its project checkout:
+    /// a new chat in it with the prompt as its first message. Nil when there is none yet, and the
+    /// call goes on to create it.
+    ///
+    /// A retry of the same call is answered from a setting keyed by its spawn id rather than with
+    /// a second chat. Sessions have no spawn column, and adding one for a single caller would be a
+    /// migration for a fact that is only ever read here.
+    private func chatInLiveProjectCheckout(
+        of project: Repo, order: AgentWorkspaceOrder, spawnID: String?, store: Store
+    ) async -> BridgeToolResult? {
+        guard let existing = WorkspaceKind.liveProjectCheckout(
+            in: project.id, among: (try? await store.workspaces(repoID: project.id)) ?? []
+        ) else { return nil }
+
+        let repeatKey = spawnID.map { "workspaceStart.projectCheckoutChat.\($0)" }
+        if let repeatKey, (try? await store.setting(repeatKey)) != nil {
+            return answer(for: existing, state: "already_started", note:
+                "You already asked for this one and it started a chat in the project checkout. "
+                    + "Nothing new was created.")
+        }
+
+        guard let addChat else {
+            return .failure(
+                "The project '\(project.name)' already has its project checkout workspace, "
+                    + "'\(existing.name)', and Bloom cannot add a chat to it from here."
+            )
+        }
+        let outcome = await addChat(existing.id, ChatCreateOrder(
+            agent: order.agent, model: order.model, effort: order.effort,
+            terminalChat: order.terminalChat, message: order.prompt
+        ))
+        switch outcome {
+        case .refused(let sentence):
+            return .failure(sentence)
+        case .created(let chat):
+            if let repeatKey { try? await store.setSetting(repeatKey, chat.chatID.rawValue) }
+            return answer(for: existing, state: "chat_added", note:
+                "The project already had its project checkout workspace, so the task went into a "
+                    + "new chat there. It runs on its own; call workspace_list or chat_read when "
+                    + "you want to know what became of it.", chat: chat.json)
+        }
+    }
+
+    private func answer(
+        for workspace: Workspace, state: String, note: String, chat: JSONValue? = nil
+    ) -> BridgeToolResult {
+        var fields: [String: JSONValue] = [
+            "workspace_id": .string(workspace.id.rawValue),
+            "link": .string(WorkspaceLink.address(workspace: workspace.id)),
+            "name": .string(workspace.name),
+            "branch": .string(workspace.branch),
+            "path": .string(workspace.path),
+            "state": .string(state),
+            "note": .string(note),
+        ]
+        if let chat { fields["chat"] = chat }
+        return .json(.object(fields))
+    }
+
     private func alreadyStarted(spawnID: String, store: Store) async throws -> Workspace? {
         try await store.workspaces(spawnToolUseID: spawnID).first { $0.state != .archived }
     }

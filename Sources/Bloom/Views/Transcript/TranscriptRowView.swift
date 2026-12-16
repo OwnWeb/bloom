@@ -38,10 +38,16 @@ struct TranscriptRowView: View, Equatable {
             && lhs.row.refusal == rhs.row.refusal
             && lhs.row.refusalReason == rhs.row.refusalReason
             && lhs.row.durationMS == rhs.row.durationMS
+            && lhs.row.advisorUsage == rhs.row.advisorUsage
             && lhs.row.resultPayload?.count == rhs.row.resultPayload?.count
             && lhs.row.parentToolUseID == rhs.row.parentToolUseID
             && lhs.isExpanded == rhs.isExpanded
+            && lhs.revealStage == rhs.revealStage
+            && lhs.summariseTool == rhs.summariseTool
             && lhs.isNested == rhs.isNested
+            && lhs.smoothMarkdownHandoff == rhs.smoothMarkdownHandoff
+            && lhs.answerPart?.index == rhs.answerPart?.index
+            && lhs.answerPart?.count == rhs.answerPart?.count
             && lhs.subagentActions == rhs.subagentActions
             && lhs.subagentHasRun == rhs.subagentHasRun
             && (lhs.responseCopyText != nil) == (rhs.responseCopyText != nil)
@@ -51,6 +57,8 @@ struct TranscriptRowView: View, Equatable {
             && lhs.row.permissionDecision == rhs.row.permissionDecision
             && lhs.row.permissionNote == rhs.row.permissionNote
             && lhs.projectName == rhs.projectName
+            && lhs.routeNote == rhs.routeNote
+            && lhs.routeChoices == rhs.routeChoices
             // Both are the list's answer about the message above this one, so neither is visible
             // in the row and both change without anything on the row changing.
     }
@@ -61,7 +69,12 @@ struct TranscriptRowView: View, Equatable {
     /// transcript, so it is handed down rather than looked up per row.
     var home: TranscriptHome
     var isExpanded = false
+    /// A call outside an opened activity group keeps its raw command in the detail behind a
+    /// one-line summary. An explicitly opened group shows each call's original header.
+    var summariseTool = false
     var isNested = false
+    /// The newly saved reply replaces the live text currently on screen.
+    var smoothMarkdownHandoff = false
     /// For a call that started a subagent, how many actions that subagent has taken, which the
     /// chat draws on this row instead of drawing the actions. See `TranscriptFold`.
     var subagentActions: Int?
@@ -74,14 +87,23 @@ struct TranscriptRowView: View, Equatable {
     /// The completed response copied by the control beside this row, or nil for intermediate
     /// prose and prose that is still streaming.
     var responseCopyText: String?
+    /// Set on the rows a long answer is cut into. The copy control stays where it is, on the first.
+    var answerPart: AnswerPart?
     /// What the project is called, so a permission row can name where a rule would apply, or nil
     /// when there is no project behind this conversation. Handed down for the same reason `home`
     /// is: it is constant for a whole transcript.
     var projectName: String?
+    /// How far a long sent message is revealed, kept by the list. See `SentTurnPreview`.
+    var revealStage = 0
+    var onReveal: ((Int) -> Void)?
     var onToggle: () -> Void = {}
     /// Answering a permission question. Never a user turn: it writes a control response that
     /// unblocks a turn already in flight.
     var onAnswer: (String, PermissionDecision) -> Void = { _, _ in }
+    /// Only on a session start row. See `SessionStartRowView`.
+    var routeNote: ModelRouteNote?
+    var routeChoices: [ModelRoute]?
+    var onReroute: (ModelRoute) -> Void = { _ in }
 
     var body: some View {
         content
@@ -111,11 +133,19 @@ struct TranscriptRowView: View, Equatable {
             // Nothing is taken out for the instructions Bloom appends. They stay in the text and
             // the bubble draws each of them as a chip where it sits: see `SentTurn`, and the row
             // this used to hand a separate string to.
-            if let review = ReviewTurn.split(typed) {
+            if let command = ShellCommand.split(typed) {
+                ShellCommandRowView(sent: command)
+            } else if let review = ReviewTurn.split(typed) {
                 UserTurnRowView(
                     text: review.message,
                     reviewChips: review.chips,
-                    home: home
+                    home: home,
+                    sentAt: row.createdAt,
+                    rewindSeq: row.seq,
+                    // A row with no one to keep its stage, as in a subagent's thread, is drawn whole.
+                    foldsLongText: onReveal != nil,
+                    stage: revealStage,
+                    onReveal: onReveal
                 )
             } else {
                 // Attachments reach the agent as paths in the prompt text, which is the only
@@ -128,7 +158,12 @@ struct TranscriptRowView: View, Equatable {
                 UserTurnRowView(
                     text: turn.body,
                     attachments: turn.paths,
-                    home: home
+                    home: home,
+                    sentAt: row.createdAt,
+                    rewindSeq: row.seq,
+                    foldsLongText: onReveal != nil,
+                    stage: revealStage,
+                    onReveal: onReveal
                 )
             }
 
@@ -146,8 +181,13 @@ struct TranscriptRowView: View, Equatable {
             }
 
         case .assistantText:
-            if let text = assistantText, !text.isEmpty {
-                ProseRowView(text: text, copyText: responseCopyText)
+            if let text = answerPart?.text ?? assistantText, !text.isEmpty {
+                ProseRowView(
+                    text: text, part: answerPart,
+                    copyText: answerPart?.isFirst == false ? nil : responseCopyText,
+                    smoothMarkdownHandoff: smoothMarkdownHandoff,
+                    sentAt: answerPart?.isFirst == false ? nil : row.createdAt
+                )
             }
 
         case .thinking:
@@ -173,11 +213,7 @@ struct TranscriptRowView: View, Equatable {
                     let run = runLink(for: use)
                     ToolRowView(
                         use: use,
-                        presentation: TranscriptPresentationCache.presentation(
-                            rowID: row.id,
-                            use: use,
-                            worktree: home.worktree
-                        ),
+                        presentation: toolPresentation(use),
                         home: home,
                         result: toolResult,
                         isError: row.isError,
@@ -229,13 +265,15 @@ struct TranscriptRowView: View, Equatable {
         case .notice:
             if let note = ConversationNotResumed.sentence(fromNote: row.payload) {
                 ConversationNotResumedRowView(sentence: note)
+            } else if let lifecycle = WorkspaceLifecycleNote(payload: row.payload) {
+                WorkspaceLifecycleRowView(note: lifecycle)
             } else {
                 RateLimitRowView(payload: row.payload)
             }
 
         case .system:
             if let info = initInfo {
-                SessionStartRowView(info: info)
+                SessionStartRowView(info: info, route: routeNote, routeChoices: routeChoices, onReroute: onReroute)
             } else if let wake = backgroundWake {
                 BackgroundWakeRowView(wake: wake)
             } else if let compaction {
@@ -285,6 +323,26 @@ struct TranscriptRowView: View, Equatable {
     private var toolUse: AgentToolUse? {
         guard case .toolUse(let use)? = event else { return nil }
         return use
+    }
+
+    private func toolPresentation(_ use: AgentToolUse) -> ToolPresentation {
+        var presentation = TranscriptPresentationCache.presentation(
+            rowID: row.id, use: use, worktree: home.worktree
+        )
+        let isOpenedMCP = isExpanded && MCPToolName(use.name) != nil
+        if summariseTool && !isOpenedMCP, let label = TranscriptActivitySummary.singleCallLabel(
+            use, isRunning: row.resultPayload == nil
+        ) {
+            presentation.label = label
+            presentation.detail = ""
+            presentation.detailLead = .none
+            presentation.literal = nil
+            presentation.chips = []
+        }
+        if let advisorUsage = row.advisorUsage {
+            presentation.detail = advisorUsage.summary()
+        }
+        return presentation
     }
 
     /// A media call becomes content only after its successful result arrives. Before that it stays
@@ -349,6 +407,7 @@ struct TranscriptRowView: View, Equatable {
         return ask
     }
 
+    /// Only a session start the Auto router chose a model for reaches this view.
     private var initInfo: AgentInit? {
         guard case .initialized(let info)? = event else { return nil }
         return info

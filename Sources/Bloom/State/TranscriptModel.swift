@@ -27,6 +27,11 @@ struct TranscriptRow: Identifiable, Hashable, Sendable {
     var refusalReason = ""
     /// Non-nil when the row came from inside a subagent, so it can be indented under its parent.
     var parentToolUseID: String?
+    /// Empty assistant blocks draw no prose and must not split adjacent activity summaries.
+    var isEmptyAssistantText = false
+    /// For a consultation of the advisor: who advised and how much it read, once the message
+    /// that consulted has closed and said so.
+    var advisorUsage: AdvisorUsage?
 
     /// For a `permissionAsk` row: how the question was settled, or nil while it is still open.
     ///
@@ -48,6 +53,12 @@ struct TranscriptRow: Identifiable, Hashable, Sendable {
         createdAt = message.createdAt
         durationMS = message.durationMS
         refID = message.refID
+        if kind == .assistantText,
+           case .assistantText(let block)? = AgentEvent.decode(
+               line: String(decoding: payload, as: UTF8.self)
+           ) {
+            isEmptyAssistantText = block.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
     }
 
     nonisolated func foldFact(seq: Int? = nil, isFresh: Bool = false, picturesFromCalls: Bool = true) -> TranscriptFold.Fact {
@@ -64,8 +75,7 @@ struct TranscriptRow: Identifiable, Hashable, Sendable {
             featured: isQuestion
                 || (picturesFromCalls && (MediaShowRow.isCall(payload) || CodexImageViewRow.isCall(payload)))
                 || (kind == .toolUse && WorkspaceSayRow.isCall(payload))
-                || (kind == .toolUse && PlanRow.isCall(payload))
-                || TranscriptRowInk.isSessionStart(kind: kind, payload: payload),
+                || (kind == .toolUse && PlanRow.isCall(payload)),
             drawsNothing: TranscriptNoise.isHidden(self)
                 || TranscriptRowInk.drawsNothing(kind: kind, payload: payload),
             settled: settled,
@@ -89,6 +99,8 @@ struct TranscriptRow: Identifiable, Hashable, Sendable {
     }
 }
 
+extension TranscriptRow: ModelRouteNoteRow {}
+
 /// The state behind one session's transcript: the rows, whether the agent is running, and the
 /// partial text currently streaming in.
 @MainActor
@@ -99,12 +111,25 @@ final class TranscriptModel {
         var effort: String
         var permissionMode: String
         var agentKind: String
+        /// A launch setting of a process that outlives every turn, so a change in Settings or in
+        /// the chat's own picker reaches an open chat only by starting that process again.
+        var advisor: AdvisorLaunch
 
-        init(session: Session) {
+        init(session: Session, advisor: AdvisorLaunch) {
             model = session.model
             effort = session.effort
             permissionMode = session.permissionMode.rawValue
             agentKind = session.agentKind.rawValue
+            // Only Claude Code has one, and another backend must not restart over it.
+            self.advisor = session.agentKind == .claudeCode ? advisor : .consult(.inherit)
+        }
+
+        /// An advisor change, often made in Settings for every chat, waits for the turn to end
+        /// rather than killing a process somebody is steering.
+        func restarts(for next: Self, midTurn: Bool) -> Bool {
+            var sameAdvisor = next
+            sameAdvisor.advisor = advisor
+            return midTurn ? self != sameAdvisor : self != next
         }
     }
 
@@ -114,7 +139,7 @@ final class TranscriptModel {
     /// Where this chat's agent runs: its worktree, or the directory retained by its Ask tab.
     /// New Ask conversations use the folder chosen in Settings, with Bloom's own folder as fallback.
     let cwd: String
-    private unowned let app: AppModel
+    unowned let app: AppModel
     /// Where this conversation's file paths point, and which workspace a file chip opens into.
     /// One value rather than the whole workspace, because those two fields are all a row has ever
     /// read off it. See `TranscriptHome`.
@@ -143,6 +168,23 @@ final class TranscriptModel {
     @ObservationIgnored private var foldCache = TranscriptFoldCache()
     @ObservationIgnored private var turnFoldCache = TranscriptTurnFoldCache()
     @ObservationIgnored private var questionIndex = PinnedQuestionIndex()
+    /// A tab switch destroys its table, but it should not discard rows already measured at this
+    /// pane's width. Kept per pane because two split panes can draw this chat at different widths.
+    /// Old split pane ids are expendable, so the cache is bounded even after many rearrangements.
+    private let heightMemories: NSCache<NSString, TranscriptHeightMemory> = {
+        let cache = NSCache<NSString, TranscriptHeightMemory>()
+        cache.countLimit = 8
+        return cache
+    }()
+
+    func heightMemory(for pane: String) -> TranscriptHeightMemory {
+        let key = pane as NSString
+        if let remembered = heightMemories.object(forKey: key) { return remembered }
+        let remembered = TranscriptHeightMemory()
+        heightMemories.setObject(remembered, forKey: key)
+        return remembered
+    }
+
     /// Tool calls that arrived moments ago, by call id, which fold before their result is back.
     /// See `TranscriptFold.freshCall`. Told through `presentationRevision`, like the cache above.
     @ObservationIgnored private var freshCalls: Set<String> = []
@@ -162,13 +204,6 @@ final class TranscriptModel {
 
     func presentationTurnFolds() -> TranscriptTurnFold.Folds {
         turnFoldCache.resolve(rows.lazy.map { $0.turnFoldFact() })
-    }
-
-    /// Every prompt in the session, for the turn minimap. The same incremental index the pinned
-    /// question reads, so a body asking for this on each pass pays only for rows that are new.
-    func turns() -> [PinnedQuestion] {
-        questionIndex.update(session: session.id, rows: rows)
-        return questionIndex.all
     }
 
     func pinnedQuestion(atOrBefore seq: Int) -> PinnedQuestion? {
@@ -206,6 +241,8 @@ final class TranscriptModel {
     /// finished one walked the entire transcript on every pass to return nil. Keeping the answer
     /// removes the walk and the dependency together. See `ContextWindowUsage.updated`.
     private(set) var contextUsage: ContextWindowUsage?
+    /// Either number on its own, until the other arrives in a later batch.
+    @ObservationIgnored private var contextHeard = ContextWindowUsage.unknown
 
     /// Text and thinking arriving live, before the completed block is persisted.
     private(set) var streamingText = ""
@@ -248,6 +285,11 @@ final class TranscriptModel {
     /// A turn that hit the account's allowance, waiting to be continued once it is back. See
     /// `LimitResume`.
     let limitResumeWatch = LimitResumeWatch()
+    /// Whether the turn running now was sent by the resume itself. See `LimitResume.armsByItself`.
+    @ObservationIgnored private var isLimitResumeTurn = false
+    /// Holds the queue while the thread is copied to another login, so no turn starts under the
+    /// old one in between. See `TranscriptModel+AccountSwitch`.
+    var isSwitchingAccount = false
 
     var draft = ""
 
@@ -255,6 +297,36 @@ final class TranscriptModel {
     /// rather than in the composer's state, because one composer is handed from session to session
     /// as a pane changes what it shows. See `PromptRecall`.
     @ObservationIgnored var promptRecall = PromptRecall()
+
+    /// The `!` command running from this chat's composer, which holds the queue while it runs (see
+    /// `DeliveryHold.command`). On the session for the reason
+    /// `promptRecall` is: the composer is handed from chat to chat. See `TranscriptModel+ShellCommands`.
+    var shellRun: ShellCommand.Run?
+    @ObservationIgnored var shellRunTask: Task<Void, Never>?
+
+    /// Starts a `!` command that was waiting for the turn to end, once it has, and once the turn's
+    /// file changes have been recorded, so the command's own changes are not filed under the turn.
+    ///
+    /// **A Stop starts it too**, at once rather than after the stopped turn's file changes are
+    /// recorded, which is not what Stop does to queued messages. That is Claude
+    /// Code's rule ("Press Esc to interrupt the turn... Claude Code keeps what you queued and sends
+    /// it right away"), and a command differs from a message here: it costs nothing to run, and
+    /// handing it back to the composer would put `! command` in front of the messages Stop also
+    /// hands back, turning all of them into one command.
+    func startWaitingShellCommand() {
+        guard shellRun?.isWaiting == true, !isRunning, !isAwaitingPermission,
+              !history.isCapturing, !history.isFinalisingTurn, !isWorkspaceArchiving else { return }
+        startShellCommand()
+    }
+
+    /// Stop on a running command, or Remove on a waiting one.
+    func stopShellCommand() {
+        guard let task = shellRunTask else {
+            shellRun = nil
+            return
+        }
+        task.cancel()
+    }
 
     /// What has been asked for on this session and has not gone yet, oldest first.
     ///
@@ -365,6 +437,10 @@ final class TranscriptModel {
     private var dispatchingDeliveryID: DeliveryID?
     private var activeInteractionMode: InteractionMode?
     private var runner: (any SessionRunner)?
+    /// The login this chat's turns run on, for routing what they report about allowances. `nil`
+    /// until known: set when a runner is made, or looked up when a report or a resume needs it.
+    /// Observed, so the account switch menu learns it.
+    private(set) var quotaOwner: QuotaOwner?
     @ObservationIgnored private var idleEvictionTask: Task<Void, Never>?
 
     func codexSubagentTranscript(for id: SubagentID) async -> SubagentTranscript? {
@@ -390,6 +466,9 @@ final class TranscriptModel {
     /// without both walking the whole transcript and still sometimes returning an older sequence.
     /// Outside observation because it is only a database cursor and nothing draws it.
     @ObservationIgnored private var highestSeenMessageSeq = -1
+    /// What each turn with no snapshot to read wrote, by its result row's id. Built with the rows,
+    /// so a footer is measured with its files rather than growing a frame later. See `TurnScan`.
+    @ObservationIgnored var turnScans: [Int64: [TurnFile]] = [:]
     /// When the current turn was handed to the runner, so a session row written before that can be
     /// recognised as belonging to the previous turn.
     private var turnStartedAt: Date?
@@ -421,6 +500,15 @@ final class TranscriptModel {
     }
 
     private var store: Store? { app.store }
+
+    /// Where a turn's snapshots are read. Their refs are shared by every worktree of a repository,
+    /// so an archived workspace, whose worktree was removed, still reads them from its project.
+    var snapshotDirectory: String {
+        // `.git` rather than the folder: Bloom can recreate `.bloom` at a removed worktree's path.
+        let isWorktree = FileManager.default.fileExists(atPath: (cwd as NSString).appendingPathComponent(".git"))
+        guard let workspace, !isWorktree else { return cwd }
+        return app.repo(for: workspace)?.path ?? cwd
+    }
     private var draftStore: Store? { app.store }
 
     // MARK: - Loading
@@ -437,6 +525,28 @@ final class TranscriptModel {
         await loader.run { [self] in await read(from: store) }
     }
 
+    /// Reconcile persisted rows while this pane is visible. The runner's event pump normally
+    /// presents them first, but a missed presentation notification must not leave a saved answer
+    /// invisible until Bloom is restarted. Store changes are coalesced and this reader caps its
+    /// own reads while a provider writes many rows in a turn.
+    func watchStoredRows(when shouldRead: @escaping @MainActor () -> Bool) async {
+        guard let store else { return }
+        var changes = store.changes(of: [.messages]).makeAsyncIterator()
+        await load()
+        guard !Task.isCancelled else { return }
+        if shouldRead() { await appendLatestMessages() }
+        while await changes.next() != nil {
+            do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+            guard !Task.isCancelled else { return }
+            if shouldRead() { await appendLatestMessages() }
+        }
+    }
+
+    func reconcileStoredRows() async {
+        await load()
+        await appendLatestMessages()
+    }
+
     /// The read itself, reached only through `loader`.
     ///
     /// The rows are built into a list off to one side and put on the model in one assignment at the
@@ -447,11 +557,23 @@ final class TranscriptModel {
     /// dragged.
     private func read(from store: Store) async {
         SwitchTrace.mark("transcript.read.start", workspace: workspace?.id)
+        let sessionID = session.id
+        // Beside the messages, because the fold below needs them: a turn whose snapshot already
+        // has its summary is not scanned, and a footer reads that summary from here.
+        async let checkpointsLoaded: Void = history.load(store: store, sessionID: sessionID)
         let messages = (try? await store.messages(sessionID: session.id)) ?? []
         SwitchTrace.mark("transcript.read.done", workspace: workspace?.id)
         // Read once for the whole session rather than per row: a transcript can hold thousands of
         // rows and at most a handful of them are questions.
         let decisions = (try? await store.permissionAskDecisions(sessionID: session.id)) ?? [:]
+
+        // These reads do not depend on the row fold. Start them while that fold runs off the main
+        // actor, so opening a long conversation does not wait for three more store round trips
+        // after its rows are ready.
+        async let opening = loadOpening(from: store)
+        await checkpointsLoaded
+        SwitchTrace.mark("transcript.checkpoints.loaded", workspace: workspace?.id)
+        let summarised = Set(history.checkpoints.filter { $0.files != nil }.compactMap(\.endSeq))
 
         // Off the main actor, and not for tidiness. The fold below is the one place in the app
         // that JSON-parses a whole session in one go: `ParentProbe.parentToolUseID` materialises
@@ -474,13 +596,15 @@ final class TranscriptModel {
                 highestMessageSeq = max(highestMessageSeq, message.seq)
                 Self.absorb(message, decisions: decisions, into: &rows, indexByRefID: &index)
             }
-            return (rows: rows, index: index, highestMessageSeq: highestMessageSeq)
+            return (rows: rows, index: index, highestMessageSeq: highestMessageSeq,
+                    scans: TurnScan.everyTurn(in: rows, skipping: summarised))
         }.value
 
         foldCache.reset()
         turnFoldCache.reset()
         freshCalls = []
         questionIndex = PinnedQuestionIndex()
+        turnScans = built.scans
         rows = built.rows
         presentationRevision += 1
         indexByRefID = built.index
@@ -490,9 +614,8 @@ final class TranscriptModel {
         // `TranscriptPrime`, which is where the whole argument for it is. Nothing cancels it: it
         // is one window of a session that has just been asked for, at `.utility`, and a handle
         // nobody would ever call `cancel` on is bookkeeping.
-        let unread = firstUnreadSeq
         Task.detached(priority: .utility) { [rows = built.rows, worktree = cwd] in
-            await TranscriptPrime.run(rows: rows, worktree: worktree, unreadSeq: unread)
+            await TranscriptPrime.run(rows: rows, worktree: worktree)
         }
 
         // Stays on the main actor, and can afford to: it walks backwards and stops as soon as it
@@ -501,17 +624,23 @@ final class TranscriptModel {
         // The one place the whole list is walked, because it is also the one place there is a
         // whole list to walk. Everything after this folds in what arrived. Nothing is held from
         // before: this is a session being read from the start.
-        contextUsage = ContextWindowUsage.latest(in: built.rows)
+        contextHeard = ContextWindowUsage.updated(.unknown, with: built.rows)
+        contextUsage = contextHeard.known
         SwitchTrace.mark("transcript.rows.built", workspace: workspace?.id)
         SwitchTrace.markOnScreen("transcript.rows.built", workspace: workspace?.id)
 
+        await opening
+        isLoaded = true
+    }
+
+    private func loadOpening(from store: Store) async {
         draft = (try? await store.draft(sessionID: session.id)) ?? ""
+        SwitchTrace.mark("transcript.draft.loaded", workspace: workspace?.id)
         // Read, and deliberately not drained. A message queued before the last quit must not
         // start a paid turn on a Mac nobody is sitting at, so it is shown as pending and goes with
         // the owner's next message. See `DeliveryHold.none`.
         await refreshQueue()
-        await history.load(store: store, sessionID: session.id)
-        isLoaded = true
+        SwitchTrace.mark("transcript.queue.loaded", workspace: workspace?.id)
     }
 
     /// Folds a stored message into the row list, pairing tool results onto their tool call.
@@ -538,6 +667,11 @@ final class TranscriptModel {
             return
         }
 
+        // The stream line that closes a message is stored as a `system` row.
+        if message.kind == .system {
+            assignAdvisorUsage(from: message.payload, to: &rows)
+        }
+
         var row = TranscriptRow(message: message)
         row.parentToolUseID = ParentProbe.parentToolUseID(message.payload)
         if message.kind == .permissionAsk,
@@ -548,6 +682,14 @@ final class TranscriptModel {
         rows.append(row)
         if message.kind == .toolUse, let refID = message.refID {
             indexByRefID[refID] = rows.count - 1
+        }
+    }
+
+    /// Hands the advisor's figures back to the consultations of the message this line closes.
+    nonisolated private static func assignAdvisorUsage(from payload: Data, to rows: inout [TranscriptRow]) {
+        guard let report = AdvisorConsultation.usageReport(in: payload) else { return }
+        for (index, usage) in report.assignments(in: rows, kind: \.kind, payload: \.payload) {
+            rows[index].advisorUsage = usage
         }
     }
 
@@ -665,6 +807,49 @@ final class TranscriptModel {
         await refreshSession()
     }
 
+    // MARK: - The router's note
+
+    /// See `ModelRouteNote`.
+    func record(_ note: ModelRouteNote) async {
+        guard let store else { return }
+        _ = try? await store.appendNext(sessionID: session.id, kind: .notice, payload: note.payload)
+        await appendLatestMessages()
+    }
+
+    /// Which session start row carries which note, and where Change is offered. See
+    /// `ModelRouteNote.placement`.
+    var routePlacement: ModelRouteNote.Placement {
+        ModelRouteNote.placement(in: rows, isQueueEmpty: pendingDeliveries.isEmpty)
+    }
+
+    /// The rungs Change offers, read from the table in Settings.
+    func routeChoices() -> [ModelRoute]? {
+        guard let table = ModelRouterPreferences().settings.table(for: session.agentKind, models: agentModels)
+        else { return nil }
+        return ModelRouteNote.choices(
+            table: table, backend: session.agentKind, current: session.model, models: agentModels
+        )
+    }
+
+    /// `cancelTurn` rather than `stop`, because Stop hands the queue back to the composer and would
+    /// pull the opening message back out of the queue it is about to join.
+    func rerunOpening(on route: ModelRoute) async {
+        guard let opening = routePlacement.offer?.opening else { return }
+        if isRunning { cancelTurn() }
+        await updatePreferences(model: route.model, effort: route.effort)
+        // The strip reads the workspace's copy, as `ComposerSessionEditor.apply` does.
+        if let model = workspace.flatMap({ app.existingModel(for: $0.id) }),
+           let index = model.sessions.firstIndex(where: { $0.id == session.id }) {
+            model.sessions[index] = session
+        }
+        await record(ModelRouteNote(route: route, analyser: nil))
+        await submit(opening)
+    }
+
+    private var agentModels: [AgentModel] {
+        ComposerModelCatalog.shared.models[session.agentKind] ?? []
+    }
+
     /// Asks the list to go back to the newest row.
     ///
     /// The live end rather than a row, and that is the whole of what changed here. This used to
@@ -699,12 +884,15 @@ final class TranscriptModel {
     /// in: as a sent bubble if nothing is holding the queue, as a pending one if something is. See
     /// `sending`.
     @discardableResult
+    /// `queuedAt` places the message in the queue, which is ordered by it. A `!` command's output
+    /// passes the time the command started, so what was typed while it ran goes after it.
     func submit(_ text: String, clearingDraft sourceDraft: String? = nil,
-                interactionMode: InteractionMode? = nil, sourcePlan: PlanArtefact? = nil) async -> Bool {
+                interactionMode: InteractionMode? = nil, sourcePlan: PlanArtefact? = nil,
+                queuedAt: Date = Date()) async -> Bool {
         guard !isWorkspaceArchiving else { return false }
         // Anything said to the chat supersedes a continuation waiting on the allowance, including
         // the continuation itself, which disarms before it gets here.
-        limitResumeWatch.cancel()
+        await callOffLimitResume()
         if usesInteractiveTerminal {
             app.alert = BloomAlert(
                 title: "This agent runs in a terminal",
@@ -723,7 +911,10 @@ final class TranscriptModel {
         // Built here rather than inside the enqueue, so the row that goes in the table and the
         // bubble that goes on screen are one object with one id. Drawn twice under two ids is the
         // duplicate that would appear the moment the queue was read back.
-        let delivery = Delivery(targetSessionID: session.id, body: body, interactionMode: interactionMode ?? session.interactionMode)
+        let delivery = Delivery(
+            targetSessionID: session.id, body: body, createdAt: queuedAt,
+            interactionMode: interactionMode ?? session.interactionMode
+        )
         // Ask Bloom is the only transcript with no workspace, and the only one named this way.
         if workspace == nil {
             let id = session.id
@@ -739,25 +930,13 @@ final class TranscriptModel {
             sending = delivery
         }
 
-        // And the list is taken to it, on the same frame, for the same reason the bubble is drawn
-        // before anything is awaited: what somebody just asked for should be the thing they are
-        // looking at.
-        //
-        // The bug this closes was Merge. The button composes a turn and sends it down this path,
-        // the transcript did not follow, and the request landed below the fold with the jump pill
-        // floating over the top of it: the one thing the owner had just triggered was the one
-        // thing off screen. It was never only Merge. Create pull request, Push, the continuation
-        // after a merge, a review sent with comments and a reply typed into a banner all arrive
-        // here, and a message typed into the composer while the reader was scrolled up did the
-        // same. One queue in, one rule about where the list sits.
-        //
-        // `jumpToLiveEnd` rather than a scroll of its own: it is the jump pill's own request, so
-        // this reuses the display-link glide in `TranscriptListView.goToLiveEnd`, which already
-        // asks `TranscriptMotion` whether Reduce Motion is on and jumps instead when it is.
-        jumpToLiveEnd()
+        // Sending does not move a reader who is looking at older messages. The visible delivery
+        // still appears at the live end, and the jump pill remains the explicit way to reach it.
+        // A reader already at the end keeps following through the table's existing end hold.
 
         do {
             _ = try await store.enqueueDelivery(delivery, clearingDraftMatching: submittedDraft, sourcePlan: sourcePlan)
+            if workspace == nil { app.ask.noteMessageSent(session.id) }
         } catch {
             // The bubble was drawn on the promise that this would be queued. It was not, so the
             // promise is taken back rather than left on screen next to a message that is never
@@ -793,15 +972,78 @@ final class TranscriptModel {
             && LimitResume.isLimitHit(result)
     }
 
+    /// A turn that ended on the allowance continues by itself once it is back, as Claude Code's
+    /// own apps do. Cancel under the turn, or anything typed, calls it off.
+    private func continueAfterLimitIfHit(_ result: AgentResult) {
+        let wasResumeTurn = isLimitResumeTurn
+        isLimitResumeTurn = false
+        guard !isRunning, offersLimitResume(after: result),
+              LimitResume.armsByItself(after: result, wasResumeTurn: wasResumeTurn) else { return }
+        continueAfterLimitResets(hitAt: Date())
+    }
+
     /// Waits for the allowance to come back and then sends `LimitResume.prompt`. See `LimitResume`
-    /// for when that is.
-    func continueAfterLimitResets(hitAt: Date) {
+    /// for when that is. Saved, so a relaunch waits again: see `AppModel.restoreLimitResumes`.
+    func continueAfterLimitResets(hitAt: Date, notBefore: Date? = nil) {
+        app.changedLimitResumes.insert(session.id)
+        let resume = LimitResume(provider: session.agentKind, hitAt: hitAt, notBefore: notBefore)
+        // Armed at launch, before any runner, the login is not known yet. Until it is, no
+        // windows are read, which keeps the resume checking rather than sending into a login
+        // whose allowance it has not seen.
+        if quotaOwner == nil { Task { _ = await resolvedQuotaOwner() } }
         limitResumeWatch.arm(
-            LimitResume(provider: session.agentKind, hitAt: hitAt),
-            quotas: { [unowned app] in app.quotas },
+            resume,
+            quotas: { [weak self, unowned app] in
+                guard let owner = self?.quotaOwner else { return [] }
+                return app.quotas(for: owner)
+            },
             refresh: { [unowned app] in await app.refreshQuotas(after: QuotaPollSchedule.onDemandFloor) },
-            send: { [weak self] in await self?.submit(LimitResume.prompt) }
+            remember: { [weak self] learned in
+                guard let self, session.workspaceID != nil else { return }
+                let saved = SavedLimitResume(hitAt: learned.hitAt, notBefore: learned.notBefore)
+                await app.saveLimitResume(saved, for: session.id).value
+            },
+            send: { [weak self] in
+                guard let self else { return }
+                isLimitResumeTurn = true
+                if await !submit(LimitResume.prompt) { isLimitResumeTurn = false }
+            }
         )
+    }
+
+    /// A provider's allowance report, written to the login that ran this chat. A report whose login
+    /// cannot be read is dropped: writing it to the system account is the bug `QuotaOwner` records.
+    private func recordQuotaReport(_ raw: Data) async {
+        guard let owner = await resolvedQuotaOwner() else { return }
+        await app.recordQuotas(AgentQuotaAdapters.quotas(fromRateLimitEvent: raw), owner: owner)
+    }
+
+    /// After the chat's thread has moved to another login. See `TranscriptModel+AccountSwitch`.
+    func moveQuotaOwner(to profile: AgentAccountProfile?) {
+        quotaOwner = QuotaOwner(profile)
+    }
+
+    func resolvedQuotaOwner() async -> QuotaOwner? {
+        if let quotaOwner { return quotaOwner }
+        guard let store else { return nil }
+        // Not `try?`: it would flatten the `nil` that means the system login into a failure.
+        let profile: AgentAccountProfile?
+        do {
+            profile = try await store.accountForPreview(session: session)
+        } catch {
+            Log.accounts.error("the chat's account could not be read: \(error.readableMessage, privacy: .public)")
+            return nil
+        }
+        // Read again after the await: a runner made meanwhile knows the login for certain.
+        if quotaOwner == nil { quotaOwner = QuotaOwner(profile) }
+        return quotaOwner
+    }
+
+    /// Cancel under the turn, and anything said to the chat. Closing also deletes the wait;
+    /// `shutdown` is the quit path and keeps it for the next launch.
+    func callOffLimitResume() async {
+        limitResumeWatch.cancel()
+        await app.saveLimitResume(nil, for: session.id).value
     }
 
     /// Why the queue in front of this chat is not moving, which is both the drain's condition and
@@ -817,6 +1059,7 @@ final class TranscriptModel {
         let model = workspace.flatMap { app.existingModel(for: $0.id) }
         return DeliveryHold.of(
             isRunningSetup: model?.isRunningSetup ?? false,
+            isRunningCommand: shellRun != nil,
             isTurnRunning: isRunning,
             isAwaitingQuestion: isAwaitingPermission
         )
@@ -830,6 +1073,7 @@ final class TranscriptModel {
     /// question the moment a running turn stopped holding the queue on two of the four backends:
     /// the tooltip went on offering to queue a message that was about to go straight out.
     var queuesNextMessage: Bool {
+        if isAwaitingOpeningRoute || isSwitchingAccount { return true }
         if history.isCapturing || history.isFinalisingTurn || (history.hasActiveTurn && !isRunning) { return true }
         if isRunning, session.interactionMode != activeInteractionMode { return true }
         return !Delivery.goesImmediately(
@@ -850,7 +1094,18 @@ final class TranscriptModel {
         if isRunning, let mode = pendingDeliveries.first?.interactionMode, mode != activeInteractionMode {
             return "Goes when this turn ends."
         }
+        // Setup is usually the longer wait, so the router's sentence shows only once setup is done.
+        if isAwaitingOpeningRoute, deliveryHold != .setup { return ModelRouting.holdSentence }
         return deliveryHold.sentence(on: session.agentKind)
+    }
+
+    /// Read off the workspace's model, like the setup half of `deliveryHold`, so only one thing holds
+    /// the question. See `OpeningRoute`.
+    var isAwaitingOpeningRoute: Bool {
+        guard let workspace, let route = app.existingModel(for: workspace.id)?.openingRoute else {
+            return false
+        }
+        return route.holds(session.id)
     }
 
     /// Hands the queue to the agent, from the front, for as long as it is allowed to go.
@@ -871,10 +1126,13 @@ final class TranscriptModel {
     /// for at that moment, and both are covered by the queue simply sitting there, visibly, until
     /// somebody says something.
     func drain() async {
-        guard !usesInteractiveTerminal else { return }
+        guard !usesInteractiveTerminal, !isSwitchingAccount else { return }
         guard !isReconcilingPresentation else { return }
         guard !history.isCapturing, !history.isFinalisingTurn, !(history.hasActiveTurn && !isRunning) else { return }
+        startWaitingShellCommand()
         guard !isWorkspaceArchiving, !wasStoppedByHand, store != nil else { return }
+        // `WorkspaceModel.runSetupThenSend` drains once the route settles, so nothing is left behind.
+        guard !isAwaitingOpeningRoute else { return }
         guard drainState.begin() else { return }
         var allowRepeat = true
         defer { finishDrain(allowRepeat: allowRepeat) }
@@ -1191,12 +1449,15 @@ final class TranscriptModel {
         // bubble claiming to have been said to an agent that was never built. It takes a database
         // that never opened, so it is close to impossible, and a message of the owner's
         // disappearing without a word is not a thing to leave resting on that.
-        guard let runner = ensureRunner() else {
+        guard let runner = await ensureRunner() else {
             await abandon(delivery, saying: "Bloom could not open an agent for this chat.")
             return false
         }
         // The queue is moving, whether or not that begins a turn.
         wasStoppedByHand = false
+        // A message from another workspace or a finished setup reaches here without `submit`,
+        // and it supersedes a continuation waiting on the allowance just as typing does.
+        await callOffLimitResume()
 
         // **Everything below is about a turn beginning, so it is asked whether one is.** On a
         // backend that takes a message mid turn this is reached with a turn already running, and
@@ -1372,6 +1633,7 @@ final class TranscriptModel {
     func stop() {
         steering = nil
         cancelTurn()
+        startWaitingShellCommand()
 
         // **And the queue comes back with it.** Not draining after a Stop was right about the
         // messages not going and wrong about what became of them: they sat under the transcript
@@ -1412,6 +1674,10 @@ final class TranscriptModel {
     /// the same method. So a Codex chat's server was never signalled by anything, which is the
     /// orphaned-children bug this app already fixed once on the Claude Code side.
     func terminateNow() {
+        // A `!` command is this chat's child too, and nothing else would stop it: a dev server
+        // started from the composer would hold its port long after the chat had gone.
+        shellRunTask?.cancel()
+        limitResumeWatch.cancel()
         // `cancelTurn` rather than `stop`, and this is the reason the two are separate: Stop's
         // other half empties the queue into a composer that is going away with this chat.
         cancelTurn()
@@ -1424,7 +1690,10 @@ final class TranscriptModel {
     /// The session itself is going away, so the pump goes with it. The event stream never ends on
     /// its own, and a pump left iterating one holds its runner alive for the rest of the launch.
     func teardown() {
+        // Cleared, closed or replaced before its turn ended: a reopened chat must not close itself.
+        _ = app.takeChatCloseBooking(session.id)
         limitResumeWatch.cancel()
+        app.saveLimitResume(nil, for: session.id)
         idleEvictionTask?.cancel()
         idleEvictionTask = nil
         terminateNow()
@@ -1439,8 +1708,11 @@ final class TranscriptModel {
     /// return happily on a Codex chat whose server was still very much alive: the interrupt landed,
     /// the turn closed, and nothing had ever been signalled.
     func shutdown() async {
+        limitResumeWatch.cancel()
+        await app.limitResumeWriteTask?.value
         idleEvictionTask?.cancel()
         idleEvictionTask = nil
+        shellRunTask?.cancel()
         guard let runner else { return }
         terminateNow()
 
@@ -1450,6 +1722,62 @@ final class TranscriptModel {
             if !alive { return }
             try? await Task.sleep(for: .milliseconds(50))
         }
+    }
+
+    func contextBreakdown() async -> ContextBreakdown? {
+        await runner?.contextBreakdown()
+    }
+
+    // MARK: Rewind hooks
+
+    /// What `TranscriptModel+Rewind.swift` needs from this file's private state, and no more.
+
+    /// The store, for the rewind's reads and writes.
+    var rewindStore: Store? { store }
+
+    /// Whether nothing is going on that a rewind would cut across: no turn, no message on its
+    /// way, none queued, no question waiting for an answer.
+    var isIdleForRewind: Bool {
+        !isRunning && sending == nil && pendingDeliveries.isEmpty && !isAwaitingPermission
+    }
+
+    /// The chat's Claude runner, made if there is none yet. Nil for any other agent and for a chat
+    /// that runs in a terminal, which has Claude Code's own `/rewind`.
+    func claudeRunnerForRewind() async -> AgentRunner? {
+        guard session.agentKind == .claudeCode, !usesInteractiveTerminal else { return nil }
+        return await ensureRunner() as? AgentRunner
+    }
+
+    /// Stops the process and forgets the runner, so the next send builds one that launches at the
+    /// rewind's resume point.
+    func dropRunnerForRewind() async {
+        await shutdown()
+        pumpTask?.cancel()
+        pumpTask = nil
+        runner = nil
+        runnerPreferences = nil
+    }
+
+    /// The hidden refs of the turn checkpoints a rewind dropped with their rows. A ref that will not
+    /// go is left behind rather than failing the rewind, because by then the rows are already gone
+    /// and an orphaned ref costs a few objects in the repository and nothing on screen.
+    func deleteSnapshots(of checkpoints: [TurnCheckpoint]) async {
+        for snapshot in checkpoints.flatMap({ [$0.before, $0.after].compactMap { $0 } }) {
+            try? await Git.deleteSnapshot(snapshot, in: cwd)
+        }
+    }
+
+    /// Says why a rewind did not happen, in the window's own alert.
+    func showRewindAlert(_ message: String) {
+        app.alert = BloomAlert(title: "Could not rewind", message: message)
+    }
+
+    /// Reads the rows again from the store, after the rewind removed some.
+    func reloadAfterRewind(agentSessionID: String?, removedFromSeq seq: Int) async {
+        session.agentSessionID = agentSessionID
+        session.lastReadSeq = min(session.lastReadSeq, seq - 1)
+        isLoaded = false
+        await load()
     }
 
     private var isWorkspaceArchiving: Bool {
@@ -1472,12 +1800,14 @@ final class TranscriptModel {
     /// nil forever if the open in `AppModel.bootstrap` throws while `isLoaded` is set true, so a
     /// second caller of this would take the app down. There is no reason for the guarantee to be
     /// somewhere other than here.
-    private func ensureRunner() -> (any SessionRunner)? {
+    private func ensureRunner() async -> (any SessionRunner)? {
         guard !usesInteractiveTerminal else { return nil }
         guard !isWorkspaceArchiving else { return nil }
         guard let store else { return nil }
-        let preferences = RunnerPreferences(session: session)
-        if runner != nil, runnerPreferences != preferences {
+        let advisor = session.agentKind == .claudeCode
+            ? await ChatAdvisor.launch(sessionID: session.id, in: store) : .consult(.inherit)
+        let preferences = RunnerPreferences(session: session, advisor: advisor)
+        if runner != nil, runnerPreferences?.restarts(for: preferences, midTurn: isRunning) ?? true {
             runner?.terminateNow()
             pumpTask?.cancel()
             pumpTask = nil
@@ -1494,13 +1824,21 @@ final class TranscriptModel {
         // minted for that workspace and the role its origin says; Ask Bloom gets the owner's own,
         // which is the same door the owner's terminal comes in through and the reason every owner
         // tool works here without one of them being written twice.
+        let profile: AgentAccountProfile?
+        do {
+            profile = try await store.accountForLaunch(session: session)
+        } catch {
+            return nil
+        }
+        quotaOwner = QuotaOwner(profile)
         let bridge = workspace.map { app.bridge?.register(session: session, workspace: $0) }
             ?? app.bridge?.register(askSession: session)
         let runner = Self.makeRunner(
             session: session,
             workspacePath: cwd,
             store: store,
-            bridge: bridge
+            bridge: bridge,
+            accountHome: profile.map(store.agentAccountHome)
         )
         self.runner = runner
         runnerPreferences = preferences
@@ -1509,7 +1847,7 @@ final class TranscriptModel {
         return runner
     }
 
-    private var usesInteractiveTerminal: Bool {
+    var usesInteractiveTerminal: Bool {
         guard let workspaceID = session.workspaceID else { return false }
         CenterTabStore.shared.load(workspaceID: workspaceID)
         return CenterTabStore.shared.terminal(for: session.id, in: workspaceID) != nil
@@ -1526,7 +1864,8 @@ final class TranscriptModel {
         session: Session,
         workspacePath: String,
         store: Store,
-        bridge: BridgeHandle? = nil
+        bridge: BridgeHandle? = nil,
+        accountHome: String? = nil
     ) -> any SessionRunner {
         switch session.agentKind {
         case .codex:
@@ -1534,14 +1873,16 @@ final class TranscriptModel {
                 workspacePath: workspacePath,
                 session: session,
                 store: store,
-                bridge: bridge?.attachment
+                bridge: bridge?.attachment,
+                accountHome: accountHome
             )
         case .grok:
             return GrokRunner(
                 workspacePath: workspacePath,
                 session: session,
                 store: store,
-                bridge: bridge?.attachment
+                bridge: bridge?.attachment,
+                accountHome: accountHome
             )
         // Cursor and OpenCode have no runner, and `AgentKind.canRunWorkspaces` is what stops a
         // chat ever being on one. A chat that somehow is falls back to Claude Code rather than
@@ -1552,7 +1893,8 @@ final class TranscriptModel {
                 workspacePath: workspacePath,
                 session: session,
                 store: store,
-                mcpConfigPath: bridge?.mcpConfigPath
+                mcpConfigPath: bridge?.mcpConfigPath,
+                accountHome: accountHome
             )
         }
     }
@@ -1569,13 +1911,46 @@ final class TranscriptModel {
     }
 
     private func evictIdleProvider() async {
+        guard let store, runner != nil else { return }
+        let stored = try? await store.setting(ProviderIdlePolicy.settingKey)
+        guard let duration = ProviderIdlePolicy.duration(stored: stored) else { return }
+        await evictProvider(idleFor: duration)
+    }
+
+    /// Lets the agent process go now, for a chat put on hold. The same guards as the idle policy,
+    /// so a turn, a queued message or background work keeps it; the next message resumes it.
+    /// True when no agent process is left.
+    @discardableResult
+    func releaseIdleProvider() async -> Bool {
+        await evictProvider(idleFor: .zero)
+        return runner == nil
+    }
+
+    /// `releaseIdleProvider`, except that backgrounded commands do not keep the process: they are
+    /// in its process group and go with it. For a chat moving to another login, where the old
+    /// process cannot outlive the thread copy and a polling script left running would otherwise
+    /// refuse the switch for as long as it polls. A running agent, a turn or a message still
+    /// keeps it. True when no agent process is left.
+    func releaseProviderStoppingCommands() async -> Bool {
+        if await releaseIdleProvider() { return true }
+        guard let current = runner, !isRunning, !isAwaitingPermission, sending == nil,
+              pendingDeliveries.isEmpty, !subagents.isWorking else { return false }
+        current.terminateNow()
+        forgetRunner()
+        subagents.agentExited()
+        return true
+    }
+
+    private func evictProvider(idleFor duration: Duration) async {
         guard let store, let current = runner, !isRunning, !isAwaitingPermission,
               sending == nil, pendingDeliveries.isEmpty, !subagents.isAnythingRunning else { return }
-        let stored = try? await store.setting(ProviderIdlePolicy.settingKey)
-        guard let duration = ProviderIdlePolicy.duration(stored: stored),
-              let waiting = try? await store.pendingDeliveries(sessionID: session.id), waiting.isEmpty,
+        guard let waiting = try? await store.pendingDeliveries(sessionID: session.id), waiting.isEmpty,
               !isRunning, sending == nil else { return }
         guard await current.evictIfIdle(for: duration), runner === current else { return }
+        forgetRunner()
+    }
+
+    private func forgetRunner() {
         pumpTask?.cancel()
         pumpTask = nil
         runner = nil
@@ -1609,6 +1984,7 @@ final class TranscriptModel {
                         let latest = feed.snapshot()
                         guard latest.revision == cursor else { continue }
                         if let event = latest.recovery?.stateEvent, case .error = event { pendingResult = nil }
+                        await reportPendingPermissionAsk()
                         if AgentPresentationReconciliation.permitsAutomaticDrain(
                             isCatchingUp: isReconcilingPresentation, isTurnRunning: isRunning || feed.isTurnRunning
                         ), let result = pendingResult {
@@ -1680,12 +2056,20 @@ final class TranscriptModel {
             wasStoppedByHand = false
             await sendSteered(steered)
         } else if !wasStoppedByHand { await drain() }
+        continueAfterLimitIfHit(result)
         if !isRunning {
             await reportToOrchestrator(CrewMessage.stopped(name: session.title, lastMessage: result.summary))
             await app.noteWorkspaceTurnEnded(
                 WorkspaceTurnEnding.ofResult(result, stoppedByOwner: wasStoppedByHand), in: session
             )
         }
+        app.closeChatIfRequested(session, wasStopped: wasStoppedByHand)
+    }
+
+    private func reportPendingPermissionAsk() async {
+        guard isAwaitingPermission, let store,
+              let ending = try? await store.pendingPermissionEnding(sessionID: session.id) else { return }
+        await app.noteWorkspaceTurnEnded(ending, in: session)
     }
 
     private func recoverPresentation(_ recovery: AgentPresentationRecovery, after cursor: UInt64) async {
@@ -1711,7 +2095,7 @@ final class TranscriptModel {
         thinkingTokens = recovery.thinkingTokens
         if let status = recovery.status { await handle(.status(status)) }
         if let retry = recovery.retry { absorb(retry) }
-        if let quota = recovery.quota { await app.recordQuotas(AgentQuotaAdapters.quotas(fromRateLimitEvent: quota)) }
+        if let quota = recovery.quota { await recordQuotaReport(quota) }
         if isAwaitingPermission { statusLabel = "Waiting on you" }
     }
 
@@ -1728,6 +2112,17 @@ final class TranscriptModel {
     /// events into a transcript would be a second writer on state that has exactly one.
     func acceptForProbe(_ event: AgentEvent) async {
         await handle(event)
+    }
+
+    /// The append profiler needs the same row mutation as a stored arrival, without a database or
+    /// runner. Its synthetic messages never leave the disposable probe process.
+    func seedRowsForProbe(_ messages: [Message]) {
+        rows = Self.rows(from: messages)
+        presentationRevision += 1
+    }
+
+    func appendRowForProbe(_ message: Message) {
+        absorb(message)
     }
 
     private func handle(_ event: AgentEvent) async {
@@ -1839,7 +2234,9 @@ final class TranscriptModel {
                 await app.archiveIfRequested(
                     workspaceNow, endedIn: session.id, wasStopped: wasStoppedByHand
                 )
+                await app.holdIfRequested(workspaceNow, endedIn: session.id, wasStopped: wasStoppedByHand)
             }
+            app.closeChatIfRequested(session, wasStopped: wasStoppedByHand, failed: true)
 
             history.isFinalisingTurn = false
 
@@ -1874,6 +2271,9 @@ final class TranscriptModel {
             // as it was. Stop's own answer is not here at all, because it has already run: the
             // queue was handed back to the composer on the frame the button was pressed.
             history.isFinalisingTurn = false
+            // Before the drain's own guards, because a Stop keeps the drain away and does not keep
+            // a waiting command away. See `startWaitingShellCommand`.
+            startWaitingShellCommand()
             if !isReconcilingPresentation, let steered = steering {
                 steering = nil
                 wasStoppedByHand = false
@@ -1881,6 +2281,7 @@ final class TranscriptModel {
             } else if !isReconcilingPresentation, !wasStoppedByHand {
                 await drain()
             }
+            if !isReconcilingPresentation { continueAfterLimitIfHit(result) }
             // After the drain, and only if nothing moved: a crew member whose orchestrator said
             // something while it was busy has just started the next turn, and telling the
             // orchestrator it has stopped in the same breath would have it act on an answer that
@@ -1897,6 +2298,9 @@ final class TranscriptModel {
                     WorkspaceTurnEnding.ofResult(result, stoppedByOwner: wasStoppedByHand), in: session
                 )
             }
+            if !isReconcilingPresentation {
+                app.closeChatIfRequested(session, wasStopped: wasStoppedByHand)
+            }
 
         case .permissionAsk:
             // The row goes in where the call would have been, and the composer stops looking like
@@ -1909,11 +2313,10 @@ final class TranscriptModel {
             if let workspaceNow {
                 NotificationService.shared.agentNeedsPermission(workspace: workspaceNow)
             }
-            // A turn stuck on the owner looks, from another workspace, exactly like one still
-            // working. Not while replaying: an ask read back after a relaunch may have been
-            // answered long ago, and the watch is spent by whatever it says.
-            if !isReconcilingPresentation, !isReplayingPastTurn, let ask = pendingPermissionAsks.last {
-                await app.noteWorkspaceTurnEnded(WorkspaceTurnEnding.ofAsk(ask), in: session)
+            // Feed runners report after reconciliation, once decisions and recovered rows have
+            // caught up. Otherwise an automatically answered ask can spend the watch mid-replay.
+            if !isReconcilingPresentation, !isReplayingPastTurn {
+                await reportPendingPermissionAsk()
             }
 
         case .permissionDecided(let resolution):
@@ -1923,12 +2326,16 @@ final class TranscriptModel {
                 statusLabel = isRunning ? "Working" : nil
             }
             await refreshSession()
+            // An answer releases the question hold. Claude Code and Codex can receive the
+            // messages queued behind it during the same turn, so this is a queue trigger too.
+            // The runner emits this only after writing the answer to the provider.
+            if !isAwaitingPermission { await drain() }
 
         case .rateLimit(let raw):
             // Both backends converge on this one event, and until now it landed here and stopped.
             // The adapters recognise their own payload and decline the rest, so this one line
             // serves every backend that publishes an allowance and every backend that does not.
-            await app.recordQuotas(AgentQuotaAdapters.quotas(fromRateLimitEvent: raw))
+            await recordQuotaReport(raw)
 
         case .subagent(let signal):
             subagents.apply(signal)
@@ -2022,7 +2429,7 @@ final class TranscriptModel {
 
     /// Pulls anything the runner has persisted since the last row we hold. The runner is the
     /// single writer, so reading back from the store keeps one ordering and one source of truth.
-    private func appendLatestMessages() async {
+    func appendLatestMessages() async {
         guard let store else { return }
         // Nothing is appended to a list the first read is still building. A workspace can be handed
         // a prompt the same moment its model is made, which starts the agent while the history is
@@ -2097,7 +2504,8 @@ final class TranscriptModel {
 
     /// Folds what the newest rows say about the context window into the held reading.
     private func noteContextWindow(in appended: ArraySlice<TranscriptRow>) {
-        let usage = ContextWindowUsage.updated(contextUsage, with: appended)
+        contextHeard = ContextWindowUsage.updated(contextHeard, with: appended)
+        let usage = contextHeard.known
         if usage != contextUsage { contextUsage = usage }
     }
 
@@ -2252,9 +2660,13 @@ final class TranscriptModel {
 
     private func notifyFinished(result: AgentResult) async {
         guard let store else { return }
-        // Every line below is about a worktree: an unread mark on a sidebar row, a workspace model
-        // to refresh, a banner naming where the turn finished. A chat with none is a chat the
-        // owner is looking at, so there is nothing to mark and nobody to tell.
+        if workspace == nil {
+            let wasViewed = app.selection == .conversation(session.id)
+            if wasViewed { await markAllRead() }
+            app.ask.noteTurnFinished(session.id, wasViewed: wasViewed)
+            return
+        }
+        // The remaining work is about a worktree: its unread mark, model and notification.
         guard let workspace, let workspaceNow else { return }
         try? await store.touch(
             workspaceID: workspace.id, unread: app.selection.workspaceID != workspace.id
@@ -2288,6 +2700,7 @@ final class TranscriptModel {
         await app.archiveIfRequested(
             workspaceNow, endedIn: session.id, wasStopped: wasStoppedByHand
         )
+        await app.holdIfRequested(workspaceNow, endedIn: session.id, wasStopped: wasStoppedByHand)
     }
 
 }
@@ -2303,3 +2716,27 @@ enum ParentProbe {
         return object["parent_tool_use_id"] as? String
     }
 }
+
+#if DEBUG
+extension TranscriptModel {
+    /// What pressing Return does to the window, with no agent behind it: the box empties, the
+    /// sentence is drawn as the instant echo, the chat turns busy and the composer asks for focus.
+    /// For `ComposerHostProbe`, which cannot call `submit` because that starts a real turn.
+    func probeSend(_ body: String) {
+        let delivery = Delivery(
+            targetSessionID: session.id, body: body, interactionMode: session.interactionMode
+        )
+        draft = ""
+        messageArrivals.sent(delivery.id)
+        sending = delivery
+        setRunning(true)
+        composerFocusRequests += 1
+    }
+
+    /// Takes back what `probeSend` drew.
+    func probeSettle() {
+        sending = nil
+        setRunning(false)
+    }
+}
+#endif

@@ -14,7 +14,7 @@ import Foundation
 ///
 /// Bloom is on both ends of this question. It wrote the tool, it minted the token the caller is
 /// using, it knows which workspace is asking, and it enforces every limit itself: the handler refuses
-/// a caller whose workspace was itself agent-started, and eight running children is the ceiling. There is nothing for a person to
+/// a caller whose workspace was itself agent-started, and running children have a configurable ceiling. There is nothing for a person to
 /// weigh that Bloom has not already decided, and the ask carries no information a person could
 /// act on beyond "an agent would like to use Bloom".
 ///
@@ -51,7 +51,7 @@ import Foundation
 ///
 /// ## The browser pane, which is where the line got its sharpest test
 ///
-/// Fourteen tools reach a browser pane the owner has open, and two of them are on the list. The
+/// Fifteen tools reach a browser pane the owner has open, and two of them are on the list. The
 /// question is not how destructive each one is, it is what a page in that pane actually is: his
 /// own application, logged in as him, with a live session. Anything that reads it out or acts
 /// inside it is doing so as him.
@@ -79,6 +79,9 @@ import Foundation
 /// can. Each prompt names a reference or a key rather than a script, which is what makes it a
 /// question a person can answer.
 ///
+/// `browser_batch` is off it because it is a list of those, and what "Always allow" means on one
+/// is `BrowserBatchPermission`.
+///
 /// **There is no tool here that runs arbitrary script in the page, and that is a decision rather
 /// than an omission.** The argument is at the head of `BrowserPaneCommand`, and the part that
 /// belongs on this list is that self-approval could not have rescued it: a permission prompt
@@ -103,7 +106,22 @@ public enum BridgeToolApproval {
     /// thinking about it rather than by inheriting a decision made before it existed.
     public static let selfApproved: Set<String> = [
         "whoami",
+        // This is the settings schema and current local SMTP connection, read without touching
+        // the project. It gives an agent facts to inspect its repository against before editing.
+        "project_setup_guide",
+        // Captured by Bloom's local inbox, visible in Incoming mails and deletable there. The
+        // address is a label, never a destination outside this Mac.
+        "mail_send",
+        // Like chat_read, these only read data held for the owner. The inbox is app-wide, so both
+        // roles can inspect its captured test messages without changing workspace selection.
+        // Opening a message marks it read, as opening it in the UI does.
+        "mail_list",
+        "mail_read",
         "workspace_start",
+        // A restore rebuilds an archived worktree from its surviving branch. It never writes
+        // over an occupied path, and the archived record remains if rebuilding fails. An owner
+        // who asked for it should not have to answer a second question for Bloom's own tool.
+        "workspace_restore",
         // Both add something the reader can see and close, in the workspace whose agent is
         // asking and nowhere else. Nothing is destroyed and nothing is hidden, which is a very
         // different weight from `workspace_merge`, which is deliberately not on this list.
@@ -125,6 +143,15 @@ public enum BridgeToolApproval {
         // piece of work stopped and asked the owner to rename the workspace by hand, and an ask
         // on this from a parent running unattended is the hung turn described above.
         "workspace_rename",
+        // The same answer as a rename: one column, nothing on disk, and the row is still in the
+        // sidebar under On hold. The way back is the same call with on_hold false.
+        "workspace_hold",
+        // Unlike the quick prompt writes below: a row lands in the band in front of the reader,
+        // an agent cannot touch a row the owner wrote, and update and remove return the old row.
+        "reference_list",
+        "reference_add",
+        "reference_update",
+        "reference_remove",
         // The only one of the four quick prompt tools on this list, and the only one of them a
         // parent can call unattended. It reads the owner's own library and changes nothing in it,
         // so the ask would carry nothing for a person to weigh, and an unanswered ask on a read is
@@ -183,9 +210,12 @@ public enum BridgeToolApproval {
         "chat_list",
         "chat_read",
         // These three are the cross-workspace handover tools. Creation uses the target project's
-        // defaults or explicit composer choices and adds a visible, restorable chat. Closing
-        // refuses a turn in flight and the last top-level chat, and keeps the transcript in
-        // Recently Closed. Renaming changes only its visible label and returns the previous one.
+        // defaults or explicit composer choices and adds a visible, restorable chat; a first
+        // message starts a turn only in the caller's own workspace, permission and work modes, beside no
+        // other working chat, which is `ChatCreateTool.messageOrder`. Closing
+        // refuses another chat's turn in flight and the last top-level chat, waits for the end of
+        // the asking chat's own turn, and keeps the transcript in Recently Closed. Renaming
+        // changes only its visible label and returns the previous one.
         // Together an unattended agent can put a fresh backend in an existing worktree without
         // destroying either the worktree or the conversation it replaces.
         "chat_create",
@@ -219,8 +249,9 @@ public enum BridgeToolApproval {
         // The projects Bloom has, read from its own database. It changes nothing, and it is the
         // call a workspace agent makes before naming another project to `workspace_start`, so an
         // ask here would hang the turn that is about to hand work on, with nothing for a person
-        // to weigh: the names are the owner's own sidebar. `project_add` and `project_hide` stay
-        // off the list and off the workspace role, because they change that sidebar.
+        // to weigh: the names are the owner's own sidebar. `project_add` is offered to a
+        // workspace agent but stays off this list because it changes that sidebar.
+        // `project_hide` and `project_unhide` also stay off the workspace role.
         "project_list",
         "workspace_list",
     ]

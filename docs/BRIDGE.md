@@ -85,8 +85,8 @@ workspace agent has is implicitly scoped to the worktree it is sitting in and th
 sitting in none.
 
 **Two clients come in on it, and neither is a special case of the other.** One is the owner's own
-terminal, holding the token the welcome window's command line step or Settings > Command Line handed them. The other is Ask Bloom, the
-conversation inside the app that belongs to no workspace: `BridgeServer.register(askSession:)`
+terminal, holding the token the welcome window's command line step or Settings > Command Line handed them. The other is a project-free
+conversation inside the app: `BridgeServer.register(askSession:)`
 attaches it to the same standalone token rather than minting one, because the definition above is
 exactly what that chat is, and a fourth role or an invented workspace would have been the only
 other ways to say so. It follows that regenerating the token from Settings cuts both off, which is
@@ -119,8 +119,9 @@ registrations from shadowing each other and did nothing about an agent holding b
 
 The test is the shim's working directory, read from the peer process on the socket. A CLI starts
 its stdio MCP servers where it is running, and Bloom runs a workspace agent in its worktree, so an
-owner shim started by a workspace agent is sitting in a worktree. Ask Bloom's shim runs in
-`Application Support/Bloom/Ask`, and a terminal the owner opened anywhere else is anywhere else.
+owner shim started by a workspace agent is sitting in a worktree. A project-free conversation's
+shim runs in `Application Support/Bloom/Conversations/<session-id>` (or the former `Ask` directory
+for an older session), and a terminal the owner opened anywhere else is anywhere else.
 An environment marker was the obvious signal and the wrong one: Codex hands an MCP server a short
 allow list of variables rather than its own environment, so nothing Bloom set on the agent would
 reach the shim. The owner running their own `claude` inside a worktree is refused too, with a
@@ -150,14 +151,20 @@ places: the listing, the dispatch and the gate.
 | Tool | What it does | workspace | owner |
 | --- | --- | :---: | :---: |
 | `whoami` | What this connection is: the workspace and its branch, the worktree path, the project, and whether the workspace was created by the owner or by another agent. From the owner's own client, which copy of Bloom was reached and how much it is holding | ✓ | ✓ |
+| `project_setup_guide` | The supported `.bloom/settings.toml` shape, setup and run scripts, and this copy of Bloom's current local SMTP settings. Read only | ✓ | ✓ |
+| `mail_send` | Send a plain text test email into this copy of Bloom's local Incoming mails inbox, using its current SMTP port. The addresses are labels in a captured message, not internet destinations | ✓ | ✓ |
+| `mail_list` | List and search the app-wide Incoming mails inbox, with counts and paginated message summaries | ✓ | ✓ |
+| `mail_read` | Read a captured message's headers, attachments and paginated text or HTML body by ID. Opening it marks it read | ✓ | ✓ |
 | `project_list` | Every project in the sidebar: name, path, default branch, how many workspaces it has, how many of those have an agent mid turn and how many have one stopped on a question, whether it is still where Bloom recorded it, whether it is hidden | ✓ | ✓ |
-| `project_add` | Register a git repository that **already exists** as a project | | ✓ |
+| `project_add` | Register a git repository that **already exists** as a project | ✓ | ✓ |
 | `project_hide` | Take a project out of the sidebar. A view preference and nothing more | | ✓ |
 | `project_unhide` | Put it back, in the place it already had | | ✓ |
 | `workspace_list` | Every workspace, its state, its worktree path, its chats and their cost, what an agent is stopped on, what is queued and why, and its local state. Read only | ✓ | ✓ |
-| `workspace_start` | Cut a worktree and put an agent in it with a task, on a new branch, existing branch or GitHub pull request. Optional `model` and `effort` choose the first chat's exact controls; either omitted value inherits the caller or Bloom's default. A workspace agent starts it in its own project, or in another one it names. With `notify_when_done`, Bloom tells the calling chat once when the new agent's first turn finishes, fails or blocks on the owner | ✓ | ✓ |
+| `workspace_start` | Cut a worktree and put an agent in it with a task, on a new branch, existing branch or GitHub pull request. Optional `model` and `effort` choose the first chat's exact controls; either omitted value inherits the caller or Bloom's default. Optional `terminal_chat` opens Claude Code or Codex in a CLI terminal, defaulting to the app's "Open new chats in" setting, including when the owner's `project_checkout` reuses a workspace. CLI opening tasks are command arguments. `workspace_say` and `notify_when_done` do not reach CLI chats. A workspace agent starts it in its own project, or in another one it names. With `notify_when_done` on a Bloom chat, Bloom tells the calling chat once when the new agent's first turn finishes, fails or blocks on the owner | ✓ | ✓ |
 | `workspace_rename` | Give a workspace the name the work in it turned out to be about. Its own by default, or any workspace named out loud by name or id; the owner must name one | ✓ | ✓ |
+| `workspace_hold` | Put a workspace on hold while somebody else has the next move, or take it off with `on_hold: false`. Its own by default, held once the asking turn has ended; any other named out loud, at once, and refused while an agent runs there or a message is queued. Any message sent to a workspace takes it off hold. Putting one on hold releases its idle agent processes, and the next message resumes them | ✓ | ✓ |
 | `workspace_archive` | Archive a workspace through normal safety checks, keeping its branch and history. For a workspace agent, its own once the turn asking for it has ended, or one it started, by id and at once; any of them, named out loud and at once, for the owner | ✓ | ✓ |
+| `workspace_restore` | Rebuild an archived workspace's worktree from its surviving branch, returning it to the active list. Takes its exact id from `workspace_list` with `include_archived: true` | | ✓ |
 | `workspace_merge` | Ask a workspace's own agent to merge its pull request | | ✓ |
 | `workspace_say` | Put a message in another workspace's chat, with the owner's authority, headed with the workspace, project and chat it came from. The owner can delete it from the receiving chat while it is queued. With `notify_when_done`, Bloom tells the calling chat once when the turn it caused finishes, fails or blocks on the owner. Refused past thirty messages to one workspace in ten minutes, or for the same words twice in that window, except from the owner's own client | ✓ | ✓ |
 | `reveal` | Point Bloom's window at one workspace, or at Home narrowed by project, scope and search. Navigation and nothing else: it creates nothing and archives nothing | | ✓ |
@@ -169,8 +176,8 @@ places: the listing, the dispatch and the gate.
 | `workspace_tabs` | The same window read as a strip: every tab in order, what it is called, which one is in front, and one true thing about what is in it | ✓ | |
 | `chat_list` | Unarchived chats in a workspace, including subagents, with IDs, titles, states and message counts. The caller's own by default; another, named out loud, for a workspace agent; always named, for the owner | ✓ | ✓ |
 | `chat_read` | Read one of those chats by ID or exact title, with bounded pages of stored transcript content, marked as quoted history | ✓ | ✓ |
-| `chat_create` | Add a top-level chat using the target project's defaults or explicit composer choices: agent, model, effort, permissions, work mode, speed, output style, context window and terminal-backed mode. The caller's own by default; another, named out loud, for a workspace agent; always named, for the owner | ✓ | ✓ |
-| `chat_close` | Close an idle top-level chat by ID or exact title, preserving it in Recently Closed. Refuses the last chat and a turn in flight. Same workspace rules as `chat_create` | ✓ | ✓ |
+| `chat_create` | Add a top-level chat using the target project's defaults or explicit composer choices: agent, model, effort, permissions, work mode, speed, output style, context window and terminal-backed mode. With `message`, it sends that as the chat's first message, as though the owner had typed it, so a slash command runs, in Bloom's own chat rather than a terminal; a workspace agent may do that only in its own workspace, in its own permission and work modes (carried to the new chat's agent, so a chat in Plan or Codex's Read only starts one that cannot write either), while no other top-level chat there is working, and the message is headed with its chat's name; it uses `workspace_say` for another workspace. The caller's own by default; another, named out loud, for a workspace agent; always named, for the owner | ✓ | ✓ |
+| `chat_close` | Close an idle top-level chat by ID or exact title, preserving it in Recently Closed. Refuses the last chat and another chat's turn in flight; the asking chat's own close is booked for the end of its turn, and is dropped with a notice to the owner if that turn was stopped or failed, or if a queued message, an agent it started, a usage-limit resume or being the last chat still holds it open. Same workspace rules as `chat_create` | ✓ | ✓ |
 | `chat_rename` | Rename a top-level chat by ID or exact title and return its previous title. Same workspace rules as `chat_create` | ✓ | ✓ |
 | `workspace_diff` | What a workspace has changed since its branch left its base, committed or not: branch, base, each file with lines added and removed, and the unified diff in bounded pages. Same defaults as `chat_list` | ✓ | ✓ |
 | `workspace_tab_select` | Make one of those tabs the one in front, by its number or by its name. It cannot make one | ✓ | |
@@ -187,6 +194,7 @@ places: the listing, the dispatch and the gate.
 | `browser_wait` | Wait for the page to load, an element, some text or an address | ✓ | |
 | `browser_console` | What the page has logged and thrown since Bloom started listening, wrapped as untrusted content | ✓ | |
 | `browser_network` | What the page has fetched, from the browser's Resource Timing record | ✓ | |
+| `browser_batch` | Run several of these in one call, in order, written as agent-browser writes them | ✓ | |
 | `terminal_start` | Open a terminal tab and run a command visibly inside it | ✓ | |
 | `terminal_read` | Read recent rendered output from a terminal tab | ✓ | |
 | `terminal_write` | Type text into a live terminal, optionally followed by Enter | ✓ | |
@@ -200,6 +208,10 @@ places: the listing, the dispatch and the gate.
 | `quick_prompt_create` | Write a new quick prompt into that library | ✓ | ✓ |
 | `quick_prompt_update` | Change one, field by field, leaving the fields it does not name alone | | ✓ |
 | `quick_prompt_delete` | Take one out of the library for good | | ✓ |
+| `reference_list` | The links this workspace's work keeps coming back to (task, merge request, staging address, documents, login pointers), each with its id, kind, title, address, detail and who wrote it. Fenced as data when an agent wrote any of them | ✓ | |
+| `reference_add` | Save one. The same link again updates that row rather than adding a second; a row the owner wrote is left as it is. Refused past forty per workspace, and for an address carrying a user name or password | ✓ | |
+| `reference_update` | Change one of those an agent saved, field by field. Answers with the row as it was. The owner's own rows are refused | ✓ | |
+| `reference_remove` | Take one an agent saved off the list. The row is kept as removed, so the owner can restore it and `reference_add` of the same address brings it back. The owner's own rows are refused | ✓ | |
 
 **A workspace another agent started gets the same column as any other.** The one tool it holds and
 cannot use is `workspace_start`: it is listed, because no role hides it any more, and the handler
@@ -320,6 +332,45 @@ One number kept its old sense deliberately: `WorkspaceStartAllowance.running`, t
 eight on the workspaces one agent has started, counts workspaces that are not archived and says so in its own
 doc comment. That is a brake on worktrees held open, not on turns in flight.
 
+### References: what a workspace keeps looking for
+
+A workspace's work keeps pointing at the same few things: its task, its merge request, the staging
+address, a document, where a login lives. `reference_*` is where an agent saves them so the next
+chat in the worktree starts by reading the list rather than searching. The owner sees them in a
+band above the composer.
+
+**Per workspace, and never per chat or per project.** A worktree is one branch and one merge
+request, and the chats held in it come and go. The table is `workspace_references`, a row of its
+own for the reason `workspace_notes` is one, and a reference carries a link and a title and never
+the state of what it links to: a stored "open" would outlive the merge.
+
+**The same link is one row.** `reference_add` of an address already saved updates that row, keyed
+by the address with case, a fragment and a trailing slash folded away, or by kind and title when
+there is no address.
+
+**Removing keeps the row aside.** `removed_at` and `removed_by` are set instead of deleting it, the
+band's list offers Restore, and `reference_add` of a removed link brings the same row back. The
+twenty most recently removed rows are kept per workspace and older ones are deleted for good. An
+agent's removal keeps the band up until the owner has opened the list, so removing the last
+reference cannot hide the way to restore it. The order is the owner's, set by dragging chips in the band; new rows go last.
+
+**An agent changes only what an agent wrote.** A row the owner typed, or edited in the band, is
+theirs: `reference_update` and `reference_remove` refuse it and `reference_add` leaves it alone. That
+is what lets the four be self-approved where `quick_prompt_create`, `_update` and `_delete` ask. A
+row lands in a band the reader is looking at, nothing the owner wrote by hand can be lost, and
+update and remove answer with the whole previous row so undoing one is a call.
+
+**`reference_list` fences what it returns** when any row's `source` is `agent`, with its own
+sentence in `BridgeUntrustedText.wrapStored`. A saved reference is text a model wrote in an earlier
+turn, read back in a later one, which is how an instruction would outlive the conversation that met
+it. It is not a defence, and nothing here stops a model that decides to obey it.
+
+**No secret belongs in one, and Bloom cannot enforce that.** The only thing it checks is an address
+carrying a user name or password. A password typed into `detail` is stored like any other sentence,
+and the only thing between it and the database, the transcript and the copy `make dev-db` makes is
+what each tool's description tells the agent. The way to keep a login here is the user name and a
+note of where the secret lives.
+
 ### Which tools need the app
 
 `BridgeToolbox.standard` holds the tools that reach nothing but the store, and it is what a
@@ -335,6 +386,14 @@ menu makes, unchanged and not copied. It adds them **to** `.standard` rather tha
 handlers again, because a copy of that list is a copy that drifts: a tool added to the core toolbox
 and not to the app's would pass every test in the suite and never reach the running app.
 
+`workspace_start`, `chat_create`, `chat_list` and `workspace_list` answer with a `link` beside each
+id: `bloom://workspace/<id>`, with `?chat=<id>` for a chat, in this copy's own scheme (`bloomdev`
+for the dev build). An agent that writes one into its reply has written something the owner can
+click, and the transcript opens it the way the sidebar would (`WorkspaceLink`, `LinkPolicy.opens`).
+That is the only kind of Bloom link a chat draws as a link. The prompt form of the same scheme
+starts an agent, and an agent's text is downstream of whatever it read, so it stays plain text in
+a chat however it is written.
+
 ## 4. What an agent cannot reach through it
 
 Nothing here writes a file directly or changes Git state. `workspace_diff` reads a worktree
@@ -348,9 +407,18 @@ brings an existing tab forward and will not make one on the way, which is what k
 terminal" from forking a second terminal.
 
 `workspace_archive` runs the app's normal archive lifecycle, including the project archive script.
+An optional `reason` (one sentence, at most 400 characters) says why the caller wants it gone. It
+travels with a booked archive, an owner confirmation and a failed archive script's retry, and
+ends up in the `.notice` row the transcript gets and in the notice shown when the archive lands.
 The worktree is removed; the branch, notes and chat history are kept. Running agents, queued
 messages, uncommitted work, local files at risk and failed safety checks refuse the call. There is
-no force or branch-deletion argument. Already archived workspaces are a no-op. This tool is not
+no force or branch-deletion argument. Pass `review: true` to offer Bloom's normal archive
+confirmation when files or a failed safety check block the archive. The result says it is awaiting
+confirmation, with the files or check failure explained; nothing is removed until the owner
+confirms in Bloom. An unanswered confirmation is never replaced by a later bridge review. Answer
+it before requesting another review. Running agents and queued messages still refuse the call.
+For an agent's own workspace, review is on unless the call passes `review: false`, the preference
+is kept with the booking, and the confirmation can only appear after the asking turn ends. Already archived workspaces are a no-op. This tool is not
 self-approved for either role: removing a worktree is a question a person answers, and `reveal` can
 show candidates before the owner chooses which to archive.
 
@@ -378,6 +446,11 @@ nothing excused: another agent still running in the workspace or a message still
 and the refusal reaches the owner as a notice, because by then there is no agent left to tell. The
 first check, made during the call, excuses only the asking chat's own running turn, and never its
 queue. See `WorkspaceArchiveSafety`, which is the one place both checks are written.
+
+`workspace_restore` uses the same rebuild as the Restore button, but leaves the window selection
+alone. It refuses a workspace that is already active or whose branch no longer exists locally or
+on the remote. If the previous path is occupied, it uses a free path and reports the relocation.
+Restoring does not run the setup script or recreate files lost when the workspace was archived.
 
 Nothing a rename touches is on disk. `workspace_rename` writes one column of one row: the branch,
 the worktree, the pull request and the directory keep the names they have. That is worth saying out
@@ -408,8 +481,9 @@ repository is handed to a workspace in another: an agent in the site's project t
 belongs in the app starts it there. The owner's client must name one, because nothing else says
 which. Either way the name goes through `BridgeProjectLookup`, so both may only name a project Bloom
 already has and both are refused in the same words when it matches nothing or matches more than
-one. `project_list` is offered to a workspace agent for this reason and no other; `project_add` and
-the two hiding tools stay with the owner, because they change the owner's sidebar.
+one. `project_list` and `project_add` are offered to a workspace agent so it can register an
+existing repository before starting work there. `project_add` changes the owner's sidebar and
+therefore remains subject to the agent's permission mode. The two hiding tools stay with the owner.
 
 Naming another project changes where the worktree is cut and nothing else. The new workspace is
 still `.agent` origin with the caller as its parent, and every rule that reads parentage reads the
@@ -637,6 +711,38 @@ reads it again. agent-browser itself could not be used, because it drives Chrome
 DevTools Protocol and this pane is a `WKWebView`, which speaks no such protocol and whose own
 inspector protocol is not open to an app. So each verb is a script of Bloom's own.
 
+**A reference belongs to one element and is never handed out again.** Numbers come from
+`BrowserRefLedger` in the app rather than from the page, so they carry on counting across
+snapshots, navigations and panes. An element keeps its reference for as long as it is on the page,
+one the page draws again is followed only when its role and name were unique and still are, and
+anything else is refused with a sentence saying which of those went wrong. A page that changes its
+view without loading another is still the same page, so a "Continue" button on the next step of a
+wizard is followed as though it were the last one, and the tool's description says so. They used to start again
+at `e1` with every snapshot, which a caller reading each outline could live with and a batch could
+not: it writes every reference down before the first one is used.
+
+**`browser_batch` is `agent-browser batch`, and agrees with it wherever it can.** The same
+`commands` and `bail`, carrying on past a failure by default, an unknown command or a wait that ran
+out counting as a failure of that command, and the answer marked as an error when anything failed
+(except one carrying a picture, where the first line counts the failures instead).
+It is a loop over the closure the single tools use, so it can do nothing they cannot. A click
+answers before the navigation it causes has begun, measured at about a millisecond, so after a
+click, a fill or a key Bloom watches for a tenth of a second for a load to start. Without that the
+next command ran in the page being left and reported success. It differs from agent-browser in
+these ways:
+
+- It asks once for the whole list, because the CLI asks before a call and not during one.
+  agent-browser holds back the one command and runs the rest. A refusal written for a single tool
+  in the CLI's own settings is not seen inside a batch.
+- It starts no further command once the agent has gone or has withdrawn the call, or, in a chat
+  drawn by Bloom, once its turn is stopped or a person has written to it. A command already running
+  finishes, and nothing more starts after forty five seconds.
+- A chat in a terminal has only the first two. Bloom sees neither an Escape nor a message typed
+  there, and not every CLI withdraws a call it interrupts, so there a batch can run on for as long
+  as those forty five seconds.
+- There is no `eval`, no waiting for a length of time, and a scroll is in screenfuls.
+- What was typed into a field is not repeated in the answer.
+
 **It cannot run script.** `evaluateJavaScript` with a caller's source would be the whole of
 browser automation in one call, and it is not here. The pane is the owner's own browser with his
 own session in it, so a script in that page reads what he can read and acts as he acts. And the
@@ -766,6 +872,7 @@ translation between them.
 | `base_branch`, or nothing | Create new branch | It lands on a new branch, and merges into the branch that was named |
 | `existing_branch` | Continue on existing branch | It lands on the branch that was named, and merges when that branch does |
 | `pull_request` | Continue on existing branch | It checks out the pull request and keeps its GitHub identity, base branch, checks and merge controls |
+| `project_checkout: true` | Continue on existing branch, in place | It lands in the project's own folder, on whatever branch it has checked out |
 
 Nothing said is a new branch from the project's default branch, which is exactly what the tool did
 before there was a choice, so every caller written against the older tool keeps working. Naming
@@ -785,6 +892,21 @@ is already sitting on is refused with what has it, git's own worktrees included 
 Bloom's rows, because git allows one worktree per branch and the alternative is git exiting 128 in
 the middle of a start. Both refusals end by offering `base_branch` on the same name, which is a
 different intention and Bloom does not take it on a caller's behalf.
+
+`project_checkout` is the one source that makes no worktree. It works in the project's own folder,
+which is the owner's real working copy, so only the owner's client may ask for it and a workspace
+agent is refused in a sentence: a workspace agent is held to its own worktree everywhere else, and
+this would be the way out of it. A project has at most one project checkout workspace. When it
+already has one, the call does not make a second: the prompt goes into a new chat in the existing
+one, through the same door as `chat_create`, and the answer says `chat_added`. A repeat of the same
+call is answered `already_started` either way. See `WorkspaceKind` for what Bloom refuses to do in
+that folder (set it up, archive it as a worktree, rename its branch, open pull requests from it).
+
+The owner's own client standing in that folder raises the question `BridgeOwnerPlacement` exists
+for: every agent Bloom starts there runs the owner's user scope shim too. Inside a live project
+checkout the caller's process lineage decides it. A process started by Bloom, directly or through
+its private tmux server, is refused like any workspace agent; the owner's `claude` in their own
+terminal is let through.
 
 A pull request can be named by number, `#number` or GitHub URL. Bloom resolves it through `gh` and
 hands the resulting `WorkspaceCheckout.pullRequest` to the same path as the create sheet. This is
@@ -832,7 +954,7 @@ So `BridgeToolApproval` names the tools Bloom answers for itself:
 
 | Self-approved | Not |
 | --- | --- |
-| `whoami`, `workspace_start`, `pane_open`, `pane_split`, `pane_close`, `pane_rename`, `workspace_rename`, `pane_list`, `workspace_tabs`, `workspace_tab_select`, `chat_list`, `chat_read`, `chat_create`, `chat_close`, `chat_rename`, `workspace_diff`, `browser_read`, `media_show`, `quick_prompt_list`, `reveal`, `agent_start`, `agent_say`, `agent_list`, `agent_stop`, `workspace_say`, `project_list`, `workspace_list` | everything else |
+| `whoami`, `project_setup_guide`, `mail_send`, `mail_list`, `mail_read`, `workspace_start`, `pane_open`, `pane_split`, `pane_close`, `pane_rename`, `workspace_rename`, `workspace_hold`, `pane_list`, `workspace_tabs`, `workspace_tab_select`, `chat_list`, `chat_read`, `chat_create`, `chat_close`, `chat_rename`, `workspace_diff`, `browser_read`, `media_show`, `quick_prompt_list`, `reveal`, `agent_start`, `agent_say`, `agent_list`, `agent_stop`, `workspace_say`, `project_list`, `workspace_list`, `reference_list`, `reference_add`, `reference_update`, `reference_remove` | everything else |
 
 It is a list rather than "anything with our prefix", so a tool added later is opted in by somebody
 thinking about it rather than by inheriting a decision made before it existed.
@@ -840,7 +962,8 @@ thinking about it rather than by inheriting a decision made before it existed.
 Answering is not a shortcut round consent, because **Bloom is on both ends of this question**. It
 wrote the tool, it minted the token, it knows which workspace is asking, and it enforces every
 limit itself: the handler refuses `workspace_start` to a caller whose workspace was itself
-agent-started, and eight is the ceiling. There is nothing for a person to weigh that
+agent-started, and eight is the ceiling; `chat_create` starts a turn only in the caller's own
+workspace, permission mode and work mode, and only while no other top-level chat there is working. There is nothing for a person to weigh that
 Bloom has not already decided, and the ask carries no information a person could act on beyond "an
 agent would like to use Bloom". None of that is true of the tools the agent brings with it: `Bash`,
 `Write` and `Edit` reach outside anything Bloom knows about, and nothing here touches them.
@@ -870,12 +993,12 @@ which tab the reader is looking at, and one click puts it back. The cost that is
 interruption, and it is answered in the tool's description rather than by a prompt: a person may be
 typing in the tab in front, so the tool says to ask before pulling them out of it.
 
-**The fourteen browser tools split, and the line between them is the chrome.** `pane_list` and
+**The fifteen browser tools split, and the line between them is the chrome.** `pane_list` and
 `browser_read` report the strip and the address bar: what is open, what it is called, where each
 browser is pointed, whether it is loading. Every fact of that is on the screen in front of the owner
 already, none of it is the contents of a page, and they have to be callable unattended because they
-are the first call of any turn that then does something useful. The other twelve are off the list, in
-two groups. `browser_reload`, `browser_go`, `browser_scroll`, `browser_click`, `browser_fill`,
+are the first call of any turn that then does something useful. The other thirteen are off the list, in
+two groups and a batch of them. `browser_reload`, `browser_go`, `browser_scroll`, `browser_click`, `browser_fill`,
 `browser_press` and `browser_wait` change what the person is looking at or act in it as them:
 a reload can lose what they had half typed into a form, a navigation is a request made from their
 browser with whatever they are logged into, and a scroll moves the page under somebody who is
@@ -883,6 +1006,15 @@ reading it. `browser_screenshot`, `browser_text`, `browser_snapshot`, `browser_c
 `browser_network` carry the page itself into a model's context, which is to say off this machine, and a page he is signed into is his own data. Bloom cannot tell a
 dev server's front page from an administration screen, so it does not try: it asks, and the person
 who can tell answers.
+
+**Allowing a batch allows what is in it and nothing else.** The rule the CLI suggests for an MCP
+tool is the whole tool, so "Always allow" on two scrolls would have allowed every click in every
+batch after it. `BrowserBatchPermission` offers the rules of the single tools instead, and a batch
+made only of tools already allowed for the project is not asked about. The prompt shows every
+command, one a line. "For this session" is not offered, because the agent keeps those rules and
+cannot look inside a batch. Whatever is granted, the agent itself is only ever told yes once: Grok's
+own "always" would have covered every batch. Codex sends no rule with an MCP question, so there a
+batch is allowed once at a time, and its prompt shows the message Codex wrote rather than the list.
 
 `reveal` is on it, and it is the one entry whose argument runs the other way from the paragraph
 below. It is called by the owner's own client, so the owner IS sitting there, and asking would put
@@ -909,8 +1041,9 @@ window is asked for anything: the depth limit, the ceiling of three and the name
 `project_list` is on it and the other project tools are not, and that is deliberate rather than an
 omission: the list is for tools an agent must be able to call while nobody is watching. A workspace
 agent reads `project_list` before naming another project to `workspace_start`, and it changes
-nothing. `project_add`, `project_hide` and `project_unhide` change the owner's sidebar and are called
-by the owner's own client, where the owner is by definition sitting there to answer.
+nothing. `project_add` changes the owner's sidebar and is offered to workspace agents, but Bloom
+does not approve its permission question for them. `project_hide` and `project_unhide` change that
+sidebar too and remain available only to the owner's own client.
 
 `quick_prompt_list` is on it and the other three quick prompt tools are not, which is the same test
 applied four times. The listing is offered to `.workspace`, so it can be called by an agent running on

@@ -10,6 +10,10 @@ import BloomCore
 struct SidebarRepoGroup: Identifiable {
     var repo: Repo
     var workspaces: [Workspace]
+    /// The project's workspaces on hold, filtered and ordered like `workspaces`. They are drawn in
+    /// the On hold section below Conversations, and neither field below counts them: a project
+    /// whose work is all on hold has nothing in progress.
+    var onHold: [Workspace]
     /// Whether any workspace in this project has finished a turn nobody has read yet.
     ///
     /// Computed over every workspace the project has, not over `workspaces`. The rows are what
@@ -47,11 +51,12 @@ struct SidebarRepoGroup: Identifiable {
         }
 
         return ProjectVisibility.listed(repos, showingHidden: showingHidden).map { repo in
-            let all = byRepo[repo.id] ?? []
-            let rows = SidebarReorder.drawn(all.filter(filter.accepts))
+            let every = byRepo[repo.id] ?? []
+            let all = every.filter { !$0.onHold }
             return SidebarRepoGroup(
                 repo: repo,
-                workspaces: rows,
+                workspaces: SidebarReorder.drawn(all.filter(filter.accepts)),
+                onHold: SidebarReorder.drawn(every.filter { $0.onHold && filter.accepts($0) }),
                 hasUnreadWork: all.contains(where: \.unread),
                 totalWorkspaces: all.count
             )
@@ -86,6 +91,8 @@ enum SidebarPaneRow: Identifiable {
     /// One of the pane's section headings when it is grouped by status. Carries its count, because
     /// a folded section is otherwise a heading that says nothing about what it is holding.
     case statusHeading(SidebarStatusGroup, count: Int, isFolded: Bool)
+    /// The name above one project's rows in a status section. See `ProjectGroup`.
+    case projectSeparator(RepoID, title: String, section: SidebarStatusGroup)
     /// The sentence that stands where a project's rows would be when it has none.
     case notice(repoID: RepoID)
 
@@ -107,6 +114,7 @@ enum SidebarPaneRow: Identifiable {
         case .pending(let pending): "workspace:" + pending.id.rawValue
         case .notice(let repoID): "notice:" + repoID.rawValue
         case .statusHeading(let group, _, _): "status:" + group.rawValue
+        case .projectSeparator(let repoID, _, let section): "separator:" + section.rawValue + ":" + repoID.rawValue
         }
     }
 
@@ -117,7 +125,7 @@ enum SidebarPaneRow: Identifiable {
     var childKey: String? {
         switch self {
         case .crew, .subagent: id
-        case .project, .workspace, .pending, .notice, .statusHeading: nil
+        case .project, .workspace, .pending, .notice, .statusHeading, .projectSeparator: nil
         }
     }
 
@@ -130,7 +138,7 @@ enum SidebarPaneRow: Identifiable {
         case .subagent(_, _, let repoID): .subagent(projectID: repoID)
         case .pending(let pending): .pending(projectID: pending.repoID)
         case .notice(let repoID): .notice(projectID: repoID)
-        case .statusHeading: .heading
+        case .statusHeading, .projectSeparator: .heading
         }
     }
 
@@ -160,6 +168,7 @@ enum SidebarPaneRow: Identifiable {
     ///   minute later, and the workspace they belong to says how many there are either way.
     static func rows(
         _ groups: [SidebarRepoGroup],
+        showingEmptyProjects: Bool = false,
         crew: (WorkspaceID) -> [CrewRow] = { _ in [] },
         subagents: (WorkspaceID) -> [SubagentRow] = { _ in [] },
         pending: (RepoID) -> [PendingWorkspace] = { _ in [] },
@@ -168,18 +177,16 @@ enum SidebarPaneRow: Identifiable {
         var rows: [SidebarPaneRow] = []
         for group in groups {
             let waiting = pending(group.id)
-            // **A project with nothing in it is not drawn at all.** It used to take two rows, its
-            // header and a sentence saying there was nothing under it, neither of which is work and
-            // both of which are in the way of the rows that are. It is still one press away: the
-            // projects button at the foot of the pane lists every project, empty ones included,
-            // each with its own `+`.
+            // Empty projects are optional because a long list of headers with no work can bury
+            // active work. When shown, they need only a header and its New workspace button.
             //
             // A project whose rows the FILTER is hiding keeps its header and says so, which is the
             // difference `totalWorkspaces` is for: a filter is a question asked for a moment, and a
             // project disappearing while it is asked would be the pane answering a different one.
-            guard group.totalWorkspaces > 0 || !waiting.isEmpty else { continue }
+            guard showingEmptyProjects || group.totalWorkspaces > 0 || !waiting.isEmpty else { continue }
             rows.append(.project(group))
             guard !group.repo.collapsed else { continue }
+            if group.totalWorkspaces == 0, waiting.isEmpty { continue }
             // A project whose only row is one being cut is not a project with no workspaces, so
             // the notice stays away: "No workspaces yet" printed directly above the workspace
             // being made is the sentence answering itself.

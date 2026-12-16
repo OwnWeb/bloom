@@ -153,6 +153,16 @@ had moved:
 `codex-auto-review`. `gpt-5.4-mini` now carries an `upgradeInfo` block naming `gpt-5.6-luna` and a
 retirement date, which nothing here reads yet.
 
+#### GPT-6.1 Sol during the Codex rollout
+
+On 2026-09-29, codex-cli 0.156.1 still listed `gpt-6-sol` but not the newly released
+`gpt-6.1-sol`. [OpenAI's model page](https://developers.openai.com/api/docs/models/gpt-6.1-sol)
+documents the id, a `medium` default effort, image input and Fast mode. Its
+[Codex model guide](https://learn.chatgpt.com/docs/models) describes efforts through Ultra. Bloom
+temporarily supplements a nonempty CLI list with that choice.
+When `model/list` includes it, the CLI's own name, efforts and service tiers take precedence.
+The model picker keeps Astra first, then 6.1 Sol, because Astra remains the most capable model.
+
 **Nothing in Bloom changed to offer the new generation.** It was fetched, drawn under the
 `displayName` the server sent, put at the head of the picker by `CodexModelRank` because 6 is above
 5.6, and given its own six-level effort list with its own default of `medium`. That is the whole
@@ -547,6 +557,7 @@ flag and Bloom infers it; here it is handed over.
 | `AgentKind.canRunWorkspaces` (`Model/Models.swift`) | Was `self == .claudeCode` | **Done.** It admits `.codex` too, and it was the last switch thrown, which is what made everything above reachable |
 | `SlashCommandIndex` | Documents in its own header that it is Claude Code's list and that a second backend gets its own index | Codex has `skills/list` as a real RPC, so its index is a call rather than a directory walk. A `CodexSkillIndex` beside it, chosen per chat |
 | `WorkspaceNamer` | Shells out to `claude` with Claude-only flags (`--json-schema`, `--tools ""`, `--safe-mode`) and gates on `Shell.which("claude")` | Leave it on Claude Code, and say so. A workspace name is not a chat, so it does not follow the chat's backend. It should fall back to the mechanical name when `claude` is absent, which it already does. Revisit only if a Codex-only machine turns out to be common |
+| `CodexRouterAsk` (`Agent/Codex/`) | The automatic router's question on Codex: one thread and one turn on a short-lived app-server, read-only sandbox, `untrusted` approval policy with every question declined, in `AgentScratchDirectory` | **Done.** Not `exec`, for the reason at the top of this file: the card wants reasoning deltas. No output schema and no `ephemeral` flag are sent, because neither has been measured here; the JSON is asked for in words. See `docs/ROUTER.md` |
 | `InstallPing.agentName(installed:)` (`System/InstallPing.swift`) | `AgentKind.allCases.first(where: \.canRunWorkspaces)`, i.e. exactly one runnable agent | Becomes a set. The wire name should report what is installed **and** runnable, not the first one. It reports no credential and must keep reporting none |
 | `ContextWindowUsage` (`Views/Center/Composer/ContextWindowUsage.swift`) | Reads the limit off `result.modelUsage.<model>.contextWindow` and the used figure off the last `assistant` event's usage | Codex hands both over directly on `thread/tokenUsage/updated`: `modelContextWindow` and the `total` breakdown. Simpler, not harder. Give it a second reader and keep the doc comment explaining why Claude needs two lines and Codex needs one |
 | `AgentsSettingsView` (`Views/Chrome/Settings/`) | Shows a "cannot run workspaces" note for anything that cannot run one | Follows `canRunWorkspaces` already, so it corrects itself. Its account table for Codex is already written and verified |

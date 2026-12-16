@@ -35,7 +35,7 @@ public enum WorkspaceMergeHandoff: Sendable, Equatable {
     case refused(String)
 }
 
-/// Asking a workspace's agent to merge, as the strip's Merge button does it.
+/// Asking a workspace's agent to merge, as the strip's agent-guided choice does it.
 ///
 /// Injected for the same reason `WorkspaceStarting` is: everything that turns a request into a
 /// turn lives in the main-actor UI graph, and a bridge handler runs off it on a background task
@@ -58,9 +58,8 @@ public typealias WorkspaceMergeRequesting =
 /// is merged", "Bloom cannot undo this". A tool reading `can_merge: true` skipped the only
 /// protective part of the whole arrangement.
 ///
-/// Bloom does not merge any more. `GitHub.merge` and `deleteRemoteBranch` are gone. Merging is a
-/// prompt composed from `PromptRegistry.mergePullRequest`, sent into the workspace's chat, and run
-/// by the agent under the owner's eyes. That is what makes a tool possible.
+/// This tool only composes the agent route through `PromptRegistry.mergePullRequest`. The window
+/// also offers a direct gh route behind its own confirmation, which an MCP caller cannot press.
 ///
 /// ## The old objection did not evaporate, it moved, and here is where
 ///
@@ -117,8 +116,8 @@ public struct WorkspaceMergeTool: BridgeToolHandling {
         description: """
             Ask a workspace's own agent to merge its pull request.
 
-            This does not merge anything. It composes the request Bloom's own Merge button \
-            composes, with the project's merge instructions attached, and sends it into that \
+            This does not merge anything. It composes the request Bloom's agent-guided merge \
+            choice composes, with the project's merge instructions attached, and sends it into that \
             workspace's chat as an ordinary message. The agent runs `gh pr merge` there, in front \
             of the owner, under whatever permission mode they set, and can say what GitHub \
             answered if it refuses.
@@ -131,7 +130,7 @@ public struct WorkspaceMergeTool: BridgeToolHandling {
             It refuses a pull request GitHub will not take, a worktree holding work GitHub has not \
             got, and a workspace whose agent is busy. When it refuses, do not run `gh pr merge` \
             yourself and do not ask another agent to. Merging publishes to a server other people \
-            share, and Bloom only does it where the owner can watch it happen.
+            share, and this tool only asks the workspace's own agent to do it.
 
             Name the workspace by the id workspace_list reports, not by its name. It squash merges \
             unless you say otherwise.
@@ -190,13 +189,18 @@ public struct WorkspaceMergeTool: BridgeToolHandling {
         }
 
         let workspace: Workspace
+        let observed: PullRequestObservation
         do {
-            guard let found = try await store.workspace(id: WorkspaceID(given)) else {
+            guard let row = try await store.workspace(id: WorkspaceID(given)),
+                  let found = try await store.observePullRequest(
+                    workspaceID: row.id, forge: await ForgeResolver.forge(for: row.path)
+                  ) else {
                 return .failure(WorkspaceMergeTrouble.unknownWorkspace(
                     id: given, alias: try await alias(for: given, store: store)
                 ).sentence)
             }
-            workspace = found
+            observed = found
+            workspace = found.workspace
         } catch {
             return .failure("Bloom could not read that workspace: \(error.readableMessage)")
         }
@@ -206,6 +210,9 @@ public struct WorkspaceMergeTool: BridgeToolHandling {
         }
         guard FileManager.default.fileExists(atPath: workspace.path) else {
             return .failure(WorkspaceMergeTrouble.worktreeGone(workspace: workspace.name).sentence)
+        }
+        guard workspace.kind.hasPullRequests else {
+            return .failure(WorkspaceMergeTrouble.projectCheckout(workspace: workspace.name).sentence)
         }
 
         // Asked before GitHub, because a busy workspace is refused whatever GitHub says and a gh
@@ -234,6 +241,10 @@ public struct WorkspaceMergeTool: BridgeToolHandling {
         case let .found(found, foundLocal):
             pullRequest = found
             local = foundLocal
+        }
+
+        guard (try? await store.acceptPullRequestRead(pullRequest, observed: observed)) == true else {
+            return .failure("The workspace or its forge changed during refresh. Ask again before merging.")
         }
 
         // The same gate the button asks, weighed the same way, quoted rather than re-derived. See
@@ -307,14 +318,16 @@ public struct WorkspaceMergeTool: BridgeToolHandling {
     }
 
     private func note(workspace: Workspace, pullRequest: PullRequest, chat: String) -> String {
-        """
+        let forge = pullRequest.forge
+        return """
         Nothing is merged. A turn has begun in '\(workspace.name)', in the chat '\(chat)': its \
-        agent has been asked to merge #\(pullRequest.number) and it runs `gh pr merge` itself, \
+        agent has been asked to merge \(forge.reference(pullRequest.number)) and it runs \
+        `\(forge.command("merge"))` itself, \
         where the owner can watch it and answer anything it asks. Bloom does not wait for that \
         turn and there is no way to wait for it from here, so do not sit idle. The merge may still \
-        not happen: GitHub is allowed to refuse, and the agent is told to stop and report a \
+        not happen: \(forge.name) is allowed to refuse, and the agent is told to stop and report a \
         refusal rather than force it. To find out what became of it, call workspace_list with \
-        include_github and read the pull request's state.
+        include_github and read the \(forge.request)'s state.
         """
     }
 
@@ -386,13 +399,19 @@ public struct WorkspaceMergeTool: BridgeToolHandling {
     /// cached "Ready to merge" from before somebody pushed a broken commit is the wrong kind of
     /// cheap.
     public static let ask: Reading = { workspace in
+        let kind = await ForgeResolver.forge(for: workspace.path)
+        let forge = ForgeResolver.client(of: kind)
         do {
-            guard let pullRequest = try await GitHub.pullRequest(
-                forBranch: workspace.branch, worktree: workspace.path
-            ) else {
+            let found: PullRequest?
+            if kind == .gitLab {
+                found = try await forge.pullRequest(for: workspace, maxAge: .zero)
+            } else {
+                found = try await forge.pullRequest(forBranch: workspace.branch, worktree: workspace.path)
+            }
+            guard let pullRequest = found else {
                 // gh answered and there is nothing, but only if gh could answer at all. Asked
                 // second because it costs a subprocess and the common case never needs it.
-                let access = await GitHub.access()
+                let access = await forge.access(in: workspace.path)
                 return access == .ready ? .noPullRequest : .unavailable(access)
             }
             let local = try? await Git.localWork(worktree: workspace.path)
@@ -400,7 +419,7 @@ public struct WorkspaceMergeTool: BridgeToolHandling {
         } catch {
             // gh threw. Which of the two it is decides the advice, so it is asked rather than
             // assumed: an unusable gh is permanent and a failed call usually is not.
-            let access = await GitHub.access()
+            let access = await forge.access(in: workspace.path)
             return access == .ready ? .failed(plainly(error)) : .unavailable(access)
         }
     }

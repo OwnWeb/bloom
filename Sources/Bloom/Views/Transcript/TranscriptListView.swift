@@ -58,19 +58,14 @@ struct TranscriptListView: View {
         let remembered = memory?.remembered(session: transcript.session.id)
         _expanded = State(initialValue: remembered?.expanded ?? [])
         _unfolded = State(initialValue: remembered?.unfolded ?? [])
+        _revealedStages = State(initialValue: remembered?.revealedStages ?? [:])
         _unfoldedTurns = State(initialValue: remembered?.unfoldedTurns ?? [])
         _liveEndRequest = State(initialValue: TranscriptLiveEndRequest(
             handled: remembered?.liveEndRequest ?? 0
         ))
         let rows = transcript.rows
         _drawn = State(initialValue: Drawn(
-            session: transcript.session.id,
-            window: TranscriptResume.window(
-                remembered,
-                tailStart: TranscriptTail.start(in: rows.lazy.map(\.kind)),
-                rowCount: rows.count
-            ),
-            rowCount: rows.count
+            session: transcript.session.id, window: .whole(rowCount: rows.count), rowCount: rows.count
         ))
         _resumed = State(
             initialValue: TranscriptResume.isResuming(remembered) ? transcript.session.id : nil
@@ -90,7 +85,12 @@ struct TranscriptListView: View {
     /// each. Kept in the pane's memory beside `expanded` and for the same reason: a turn somebody
     /// opened to read must not fold itself away again behind a tab switch.
     @State private var unfolded: Set<Int> = []
-    /// Completed turns whose activity groups the reader opened together.
+    /// How far each long sent message is revealed. See `TranscriptPaneState.revealedStages`.
+    @State private var revealedStages: [Int: Int] = [:]
+    /// Folds opened by a click in this pane, which stay open at the live end. Not remembered, so a
+    /// live fold restored after a pane change still folds back. See `refoldedAtLiveEnd`.
+    @State private var openedHere: Set<Int> = []
+    /// Completed turns whose interim work the reader opened beneath the prompt.
     @State private var unfoldedTurns: Set<Int> = []
     /// Whether the reader has unfolded the setup log at the head of this conversation, and nil
     /// while nobody has. Here rather than in the setup views, because the table measures a copy of
@@ -113,7 +113,6 @@ struct TranscriptListView: View {
     /// Completed turn boundaries and durations for the control beneath their activity.
     @State private var turnFolds = TranscriptTurnFold.Folds.none
     @State private var turnFoldSession: SessionID?
-    @State private var turnFoldRevision = -1
     @State private var geometry = TranscriptGeometry()
     /// The width a bubble may fill, held as an object rather than in `geometry` so a pane changing
     /// width invalidates the handful of views that draw a bubble rather than this whole body. See
@@ -125,17 +124,10 @@ struct TranscriptListView: View {
     /// clipped by the pane. Only `TranscriptHoverOverlay` reads it, so a hover never re-runs this
     /// body. See `TranscriptHoverHost`.
     @State private var hoverHost = TranscriptHoverHost()
+    /// Select All across every row, and the copy it answers. See `TranscriptConversationSelection`.
+    @State private var conversationSelection = TranscriptConversationSelection()
     @State private var didPosition = false
     @State private var showsSetup = false
-    /// Whether the window has grown in the last moment, which is the throttle on `growWindow`.
-    ///
-    /// **In a box, because nothing in the body reads it and as `@State` it cost a full pass to
-    /// clear.** Growing the window writes `drawn`, which is a pass this list owes: four hundred
-    /// rows really did arrive. Clearing this flag a fifth of a second later owed nothing at all,
-    /// and it rebuilt every entry in the window to change a boolean no view draws from. On the
-    /// owner's 2,981 row session an upward scroll grows about eight times, so that was eight
-    /// rebuilds of up to 2,981 entries each, for nothing. See `GeometryBox`.
-    @State private var isGrowing = GeometryBox(false)
     /// Whether a reader currently has the transcript's scroll view. Idle history preparation is
     /// allowed to spend main-thread time only after that gesture has ended.
     @State private var isLiveScrolling = GeometryBox(false)
@@ -151,36 +143,29 @@ struct TranscriptListView: View {
     /// every frame of every scroll, and as `@State` every one of those frames would re-run this
     /// body, to store a number the body never reads.
     @State private var contentOffset = GeometryBox(0.0)
-    /// How far below the viewport the end of the conversation is, read for one thing only: how
-    /// long the jump pill's travel back to the live end should run for.
-    @State private var reachToEnd = GeometryBox(0.0)
     /// The row at the top of the pane and how far above its top the pane starts, in a box for the
-    /// reason the two above are: it moves on every frame of a scroll and nothing draws from it. It
-    /// replaces the set of visible row ids the lazy stack had to keep, because a table can simply
-    /// be asked which row is at the top.
+    /// same reason as `contentOffset`: it moves on every frame of a scroll and nothing draws from
+    /// it. It replaces the set of visible row ids the lazy stack had to keep, because a table can
+    /// simply be asked which row is at the top.
     ///
     /// Both halves, because the row alone is the top of the row: see
     /// `TranscriptPaneState.anchorDelta`. Nil until the table has a stored row to name, and never
     /// cleared by a pane that cannot see one, so what is written down is the last real place.
-    @State private var topPlace = GeometryBox<(seq: Int, delta: CGFloat)?>(nil)
-    /// Scroll navigation belongs to its two overlays. Moving between turns must not rebuild the
-    /// table's entries, which are independent of the pinned question and minimap highlight.
+    @State private var topPlace = GeometryBox<(seq: Int, part: Int, delta: CGFloat)?>(nil)
+    /// Scroll navigation belongs to the pinned question overlay. Moving between turns must not
+    /// rebuild the table's entries just to update that compact header.
     @State private var scrollNavigation = TranscriptScrollNavigation()
-    /// Whether the pane is wide enough for the minimap beside the column. See `TurnMinimap.fits`.
-    @State private var minimapFits = false
     /// Whether the pane is at the live end EXACTLY, which is not `geometry.isNearBottom`.
     ///
     /// **Two different questions, and one number was answering both.** `ScrollEnd.threshold` is 96
-    /// points and it answers "may an arriving row move the view", which is a question about a
-    /// reader who has nudged the wheel and is still following along. What is written down here is
-    /// "where was this person", and somebody ninety points up is somebody who scrolled up ninety
-    /// points: coming back to the live end instead is the pane deciding it knows better.
+    /// points and describes a pane near enough to the end for a setup log update. This value
+    /// records where the reader actually is: somebody ninety points up should return to that
+    /// position, and a new message should leave them there.
     /// `TranscriptAnchor.isAtEnd` is the exact test and its doc comment already draws the line.
     ///
-    /// Exact, and then the two standing claims to be there, because neither of those is a reader
-    /// who has gone anywhere: `TranscriptTableController.holdsEnd` is somebody having asked for
-    /// the end out loud, and `TranscriptLiveEndFollower.isFollowing` is a turn being watched
-    /// arrive, which parks the view up to `TranscriptFollow.takeBack` behind the end on purpose.
+    /// Exact, and then the standing claim to be there, because that is not a reader who has gone
+    /// anywhere: `TranscriptTableController.holdsEnd` is the place being the end, which a travel to
+    /// it draws up to `TranscriptFollow.takeBack` short on purpose.
     @State private var atLiveEnd = GeometryBox(false)
 
     /// Which rows have only just turned up, so they settle in rather than appear at full opacity
@@ -196,24 +181,19 @@ struct TranscriptListView: View {
     @State private var arrivalSession: SessionID?
 
     @State private var controller = TranscriptTableController()
-    /// The travel the jump pill makes. See `TranscriptLiveEndScroller`, which carries the frame
-    /// timings that put an AppKit level scroll there in place of a `withAnimation`.
-    @State private var scroller = TranscriptLiveEndScroller()
     @State private var liveEndRequest = TranscriptLiveEndRequest()
-    /// What keeps the view with the newest row while a turn runs. See `TranscriptLiveEndFollower`.
+    /// The clock of the travel to the newest row while a turn runs. See `TranscriptLiveEndFollower`.
     /// Nothing in this body reads it, on purpose: it writes no SwiftUI state, so following a turn
     /// costs no pass over this list.
     @State private var follower = TranscriptLiveEndFollower()
 
     @Environment(AppModel.self) private var app
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    /// Whether this window is the one in front, which is the whole of what the follower needs it
-    /// for: a display link in a backgrounded app is a battery cost with nobody watching it.
-    @Environment(\.controlActiveState) private var activeState
     /// The text scale the rows are drawn at, which is part of what the height cache is keyed on: a
     /// row at a different size is a different height, and an offset written down at one size is a
     /// point into a document laid out at another.
     @Environment(\.fontScale) private var fontScale
+    @Environment(\.workspaceColumnActivity) private var columnActivity
     @Environment(\.chatFont) private var chatFont
     /// And the line height, for the same reason: a step is points on every line of every
     /// paragraph, so a row at another step is another height.
@@ -231,7 +211,6 @@ struct TranscriptListView: View {
     }
 
     @State private var drawn: Drawn
-
     /// Where `remember` writes, captured beside the state it is writing rather than read from the
     /// body when the write happens.
     ///
@@ -248,16 +227,16 @@ struct TranscriptListView: View {
     /// Where this session was opened, so the reveal can put it back there once the history has
     /// landed under it.
     ///
-    /// Three openings and only one of them is the live end: a session opened on an unread mark or
-    /// on a row somebody searched for was opened where the reader asked to be, and putting it back
-    /// means putting it back THERE.
+    /// Only one of these is the live end: a session opened on a row somebody searched for, or on
+    /// the place they left, was opened where the reader asked to be, and putting it back means
+    /// putting it back THERE.
     private enum Opening: Equatable {
         case liveEnd
         case row(Int, UnitPoint)
-        /// A row and how far above its top the pane started, which is where a reader who was part
-        /// way down a long answer left off. Not the same as `.row(seq, .top)`, which is a row
+        /// A row, its answer part and how far above its top the pane started, which is where a reader
+        /// part way down a long answer left off. Not the same as `.row(seq, .top)`, which is a row
         /// somebody is being SHOWN. See `TranscriptPaneState.anchorDelta`.
-        case rowOffset(Int, Double)
+        case rowOffset(Int, Int, Double)
         case offset(Double)
 
         /// The row this opening names, for the two cases that name one.
@@ -266,12 +245,13 @@ struct TranscriptListView: View {
         /// site got it wrong the moment a second case named a row.** `revealedSeqs` matched
         /// `.row` alone, so a returning reader, who has been restored through `.rowOffset` since
         /// the anchor delta was added, could have the row they left at the top of the pane folded
-        /// away underneath them: `put(at:)` then finds no index for it and nothing moves at all.
+        /// away underneath them: the place then names a row the table has no index for, and
+        /// nothing moves at all.
         /// A switch with no `default` means the next case that names a row cannot be added without
         /// answering this.
         var seq: Int? {
             switch self {
-            case .row(let seq, _), .rowOffset(let seq, _): seq
+            case .row(let seq, _), .rowOffset(let seq, _, _): seq
             case .liveEnd, .offset: nil
             }
         }
@@ -287,58 +267,19 @@ struct TranscriptListView: View {
 
     // MARK: - The rows
 
-    /// The rows this pass draws, which is every row of the session except on the frame that
-    /// arrives at it.
-    ///
-    /// Opening a session on its live end used to realise, measure and style every row above it:
-    /// 269ms of the main thread on a four thousand row session. So the arrival draws
-    /// `TranscriptTail`'s last eighty rows and the history goes in behind them a frame later.
-    ///
-    /// This is the only thing in the app that ever sees part of a session. `transcript.rows` is
-    /// the whole of it throughout, which is what the unread counts are computed over and what
-    /// `TurnFooterView` hands to `TurnScan` to walk backwards through, and neither could be right
-    /// over a slice that starts in the middle.
+    /// The rows this pass draws: the whole session. NSTableView only builds the rows on screen and
+    /// is told every height from a cache, so handing it four thousand rows costs no more on arrival
+    /// than eighty, and the scroller is the size of the conversation from the first frame.
     private var visibleRows: ArraySlice<TranscriptRow> {
         let window = drawnWindow
         return transcript.rows[window.start..<window.end]
     }
 
-    /// The first row of the session this pass hands to the table.
-    ///
-    /// The window itself is state, because it only ever grows and a window recomputed from scratch
-    /// on every pass would shrink back the moment the thing that widened it went away, taking the
-    /// rows out from under the reader. What is computed here is the one thing that cannot be
-    /// state: a row somebody has asked for by name has to be in the list on the very pass that
-    /// asks for it, and `position` pins the answer the moment it has used it.
+    /// The window this pass hands to the table, including rows appended since it was written down.
     private var drawnWindow: TranscriptWindow {
         let rows = transcript.rows
-        guard drawn.session == transcript.session.id else {
-            return TranscriptWindow.opening(
-                rowCount: rows.count,
-                tailStart: TranscriptTail.start(in: rows.lazy.map(\.kind)),
-                mustReach: mustReachIndex
-            )
-        }
-        let held = drawn.window.includingAppendedRows(previousCount: drawn.rowCount, rowCount: rows.count)
-        guard let mustReach = mustReachIndex, mustReach < held.start || mustReach >= held.end else {
-            return held
-        }
-        return TranscriptWindow.opening(
-            rowCount: rows.count, tailStart: held.start, mustReach: mustReach
-        )
-    }
-
-    /// The row the reader has asked for by name, if there is one: a search result, or the unread
-    /// mark a session opens on. A scroll can only find a row the table is drawing, so the window
-    /// is opened wide enough to hold it whatever the tail said.
-    private var mustReachIndex: Int? {
-        let seqs = transcript.rows.lazy.map(\.seq)
-        if let target = app.pendingTranscriptTarget,
-           target.workspaceID == transcript.workspace?.id {
-            return TranscriptWindow.index(ofSeqAtOrAfter: target.seq, in: seqs)
-        }
-        if let unread = transcript.firstUnreadIndex { return unread }
-        return nil
+        guard drawn.session == transcript.session.id else { return .whole(rowCount: rows.count) }
+        return drawn.window.includingAppendedRows(previousCount: drawn.rowCount, rowCount: rows.count)
     }
 
     /// The rows something has asked to be visible, which is what stops a fold hiding them.
@@ -347,32 +288,41 @@ struct TranscriptListView: View {
     /// vanish the moment the run around it closed.
     ///
     /// **The rest is the row this session was OPENED on, and it is worse than cosmetic.** A scroll
-    /// can only find a row the table is drawing, so a search hit, an unread mark or the row a
-    /// returning reader left at the top of the pane, folded away, is not a row somewhere off
-    /// screen: `put(at:)` finds no index, nothing moves, and the reader lands at the top of a
-    /// conversation they were meant to be put back into. They are exactly the seqs
-    /// `mustReachIndex` widens the window for, said again as sequence numbers. Which openings
-    /// name a row is `Opening.seq`'s question, and it is asked there because asking it here was
-    /// how the returning reader's case went missing.
+    /// can only find a row the table is drawing, so a search hit or the row a returning reader
+    /// left at the top of the pane, folded away, is not a row somewhere off screen: the place
+    /// finds no index, nothing moves, and the reader lands at the top of a conversation they were
+    /// meant to be put back into. Which openings name a row is `Opening.seq`'s question, and it is
+    /// asked there because asking it here was how the returning reader's case went missing.
     ///
-    /// **Read from `opening` rather than from the two things that answered it, because both are
-    /// gone moments later.** `takeTranscriptTarget` consumes the search result and `markAllRead`
-    /// clears the unread mark, both in `position`, so a rule that asked them directly would fold
+    /// **Read from `opening` rather than from the search result that answered it, because that is
+    /// gone moments later.** `takeSearched` takes it, so a rule that asked it directly would fold
     /// the run away a beat after putting the reader inside it. `opening` is what that decision was
-    /// written down as and it lasts as long as the visit. The live two are still asked, because
-    /// the pass that assembles the entries runs before `position` has run at all.
+    /// written down as and it lasts as long as the visit. The result is still asked while it is
+    /// outstanding, because the pass that assembles the entries runs before the opening is decided.
     ///
     /// The cost is one run staying open for the visit, at the place the reader was put. That is
     /// the run whose context they are most likely to want.
     private var revealedSeqs: Set<Int> {
         var out = expanded
         if let seq = opening?.seq { out.insert(seq) }
-        if let target = app.pendingTranscriptTarget,
-           target.workspaceID == transcript.workspace?.id {
-            out.insert(target.seq)
-        }
-        if let unread = transcript.firstUnreadSeq { out.insert(unread) }
+        if let seq = searchedSeq { out.insert(seq) }
         return out
+    }
+
+    /// The row of a search result still waiting to be shown in this conversation. Matched on the
+    /// session too, or another chat of the same workspace would take it and scroll to that number.
+    private var searchedSeq: Int? {
+        guard let target = app.pendingTranscriptTarget,
+              target.workspaceID == transcript.workspace?.id,
+              target.sessionID == transcript.session.id else { return nil }
+        return target.seq
+    }
+
+    /// Takes the search result this opening answers. At the scroll and not at the decision: an
+    /// arrival cancelled between the two leaves it outstanding rather than losing it.
+    private func takeSearched() {
+        guard case .row = opening, searchedSeq != nil, let workspaceID = transcript.workspace?.id else { return }
+        _ = app.takeTranscriptTarget(for: workspaceID)
     }
 
     /// Keep insertion and folding as separate table updates during a live turn. A new session
@@ -384,21 +334,21 @@ struct TranscriptListView: View {
         return TranscriptFold.mayAdopt(fresh, over: folds, drawn: drawn) ? fresh : folds
     }
 
-    /// A result lands before its duration control appears. A new session still gets its own
-    /// boundaries on the first pass.
+    /// A result lands before its duration control appears. See `TranscriptTurnFold.takesFreshTurns`.
     private func turnFoldsForThisPass() -> TranscriptTurnFold.Folds {
-        guard turnFoldSession == transcript.session.id else {
-            return transcript.presentationTurnFolds()
-        }
-        guard turnFoldRevision == transcript.presentationRevision else { return turnFolds }
-        return turnFolds
+        let takesFresh = TranscriptTurnFold.takesFreshTurns(
+            held: turnFolds, heldFor: turnFoldSession, showing: transcript.session.id
+        )
+        return takesFresh ? transcript.presentationTurnFolds() : turnFolds
     }
 
     /// What a link in any row of this transcript does. Comparable, so that a fresh struct per pass
     /// is not a change: see `TranscriptRowEnvironment`, which is what carries it to the rows.
     private var linkActions: TranscriptLinkActions {
         TranscriptLink.actions(
-            for: transcript.workspace.flatMap { app.existingModel(for: $0.id) }, pane: memory?.pane
+            for: transcript.workspace.flatMap { app.existingModel(for: $0.id) },
+            pane: memory?.pane,
+            session: transcript.session.id
         )
     }
 
@@ -425,12 +375,28 @@ struct TranscriptListView: View {
             app: app,
             hoverHost: hoverHost,
             bubbleWidth: bubbleWidth,
+            conversation: conversationSelection,
             linkActions: linkActions,
+            table: controller,
             fontScale: fontScale,
             chatFont: chatFont,
             lineHeight: chatLineHeight,
+            chatMeasures: ChatWidthPreference.shared.measures,
             reduceMotion: reduceMotion
         )
+    }
+
+    /// The wall a failed turn ran into, from its own rows. Only a turn that ended on the limit
+    /// walks back, so a pass over a long session costs cached decodes only: parsing each failed
+    /// result's raw line again took 94 ms of main thread in a two minute trace.
+    private func limitHit(closing index: Int, in rows: [TranscriptRow]) -> LimitHit? {
+        let row = rows[index]
+        guard case .result(let result)? = TranscriptEventCache.event(rowID: row.id, payload: row.payload),
+              !result.succeeded,
+              let line = TranscriptEventCache.json(rowID: row.id, payload: row.payload),
+              LimitResume.isLimitHit(line: line) else { return nil }
+        let turn = rows[..<index].reversed().lazy.map { (kind: $0.kind, payload: $0.payload) }
+        return LimitHit.latest(walkingBack: turn)
     }
 
     /// Everything the table draws, in order.
@@ -484,13 +450,20 @@ struct TranscriptListView: View {
         // and the `onChange` at the foot of `body`, which is the pass.
         let folds = foldsForThisPass(drawn: drawnRange)
         let turnFolds = turnFoldsForThisPass()
-        // The same action groups drive their own rows and the completed turn control. The core
-        // computes their hidden indices once for both readers.
-        let disclosures = TranscriptTurnFold.disclosures(
-            work: folds, turns: turnFolds, revealed: revealed, drawn: drawnRange
+        // Action groups retain their own disclosure when the outer turn is opened.
+        let hiddenActivity = TranscriptTurnFold.hiddenActivity(
+            work: folds, revealed: revealed, drawn: drawnRange
         )
         let lastVisibleRow = drawnRows.last(where: { !TranscriptNoise.isHidden($0) })
-        let lastVisibleSeq = lastVisibleRow?.seq
+        // Claude Code stores `commands_changed` or `peer_message_hold` after a result. They draw
+        // nothing, and counting them took the limit resume control off the turn that hit the wall.
+        let closingSeq = drawnRows.last(where: {
+            !TranscriptNoise.isHidden($0) && !TranscriptRowInk.drawsNothing(kind: $0.kind, payload: $0.payload)
+        })?.seq
+        // Once per pass, and into each key below: the cell is only rebuilt when its key changes,
+        // so a Change worked out inside it stayed on screen after it stopped applying.
+        let routePlacement = transcript.routePlacement
+        let offeredChoices = routePlacement.offer == nil ? nil : transcript.routeChoices()
         let hasCompletedTurn = drawnRange.upperBound == rows.count && sending == nil
             && lastVisibleRow.map { transcript.isCurrentTurnResult($0) } == true
         // The group the loop is inside, so its line is emitted once, and the indices of its
@@ -511,7 +484,13 @@ struct TranscriptListView: View {
             )
         }
         var responseCopies: [Int: String] = [:]
-        for resultRow in drawnRows where resultRow.kind == .result && resultRow.parentToolUseID == nil {
+        var answerIndexByTurn: [Int: Int] = [:]
+        let drawnIndexBySeq = Dictionary(uniqueKeysWithValues: drawnRows.indices.map {
+            (rows[$0].seq, $0)
+        })
+        for index in drawnRows.indices {
+            let resultRow = rows[index]
+            guard resultRow.kind == .result, resultRow.parentToolUseID == nil else { continue }
             guard let placement = TurnAnswerPlacementCache.placement(rowID: resultRow.id, build: {
                 guard case .result(let result)? = TranscriptEventCache.event(
                     rowID: resultRow.id, payload: resultRow.payload
@@ -521,6 +500,40 @@ struct TranscriptListView: View {
                 )
             }) else { continue }
             responseCopies[placement.rowSeq] = placement.text
+            if let turn = turnFolds.turn(containing: index),
+               let answerIndex = drawnIndexBySeq[placement.rowSeq] {
+                answerIndexByTurn[turn.firstSeq] = answerIndex
+            }
+        }
+
+        let visibility = rows.lazy.map { row in
+            return TranscriptTurnFold.Visibility(
+                seq: row.seq,
+                keepsVisible: TranscriptTurnVisibilityCache.keepsVisible(row)
+            )
+        }
+        var collapsedTurns = TranscriptTurnFold.Collapsed()
+        var turnDisclosures: [Int: (durationMS: Int, isExpanded: Bool, shows: Bool)] = [:]
+        var turnsWithDisclosure: Set<Int> = []
+        for turn in turnFolds.all where drawnRange.contains(turn.span.lowerBound) {
+            let base = TranscriptTurnFold.foldedWork(
+                turn: turn, answerIndex: answerIndexByTurn[turn.firstSeq],
+                in: visibility, revealed: [], drawn: drawnRange
+            )
+            let shown = base != nil
+            let protected = revealed.isEmpty ? base : TranscriptTurnFold.foldedWork(
+                turn: turn, answerIndex: answerIndexByTurn[turn.firstSeq],
+                in: visibility, revealed: revealed, drawn: drawnRange
+            )
+            let isExpanded = unfoldedTurns.contains(turn.firstSeq) || (shown && protected == nil)
+            turnDisclosures[turn.span.lowerBound] = (
+                durationMS: turn.durationMS ?? 0, isExpanded: isExpanded, shows: shown
+            )
+            if shown { turnsWithDisclosure.insert(turn.firstSeq) }
+            if !isExpanded, let protected { collapsedTurns.add(protected) }
+        }
+        func isCollapsed(_ index: Int) -> Bool {
+            collapsedTurns.contains(index) && !TranscriptTurnVisibilityCache.keepsVisible(rows[index])
         }
 
         // What an Agent call row opens. Built once for the pass, and nil where there is no
@@ -607,8 +620,22 @@ struct TranscriptListView: View {
 
         for index in drawnRows.indices {
             let row = drawnRows[index]
-            // The existing result or next user row owns the completed work control. Inserting a
-            // separate entry here would turn a normal completion into a table reload.
+            // Session starts are noise, except the one carrying the Auto router's choice and Change.
+            let routeNote = routePlacement.notes[row.seq]
+            let drawsNothing = routeNote == nil
+                && TranscriptRowInk.drawsNothing(kind: row.kind, payload: row.payload)
+            if let disclosure = turnDisclosures[index] {
+                out.append(turnFoldEntry(
+                    firstSeq: row.seq,
+                    durationMS: disclosure.durationMS,
+                    isExpanded: disclosure.isExpanded,
+                    shows: disclosure.shows,
+                    session: sessionID
+                ))
+            }
+            if isCollapsed(index) { continue }
+            // The result or next user row still supplies the duration to the footer when a turn
+            // has no work disclosure after its prompt.
             let closingTurn: TranscriptTurnFold.Turn?
             if row.kind == .result {
                 closingTurn = turnFolds.turn(containing: index)
@@ -618,22 +645,16 @@ struct TranscriptListView: View {
             } else {
                 closingTurn = nil
             }
-            let workDisclosure: CompletedWorkDisclosure?
-            if let closingTurn, closingTurn.isComplete,
-               disclosures.expandableTurns.contains(closingTurn.firstSeq) {
-                workDisclosure = CompletedWorkDisclosure(
-                    firstSeq: closingTurn.firstSeq,
-                    durationMS: closingTurn.durationMS ?? 0,
-                    isExpanded: unfoldedTurns.contains(closingTurn.firstSeq),
-                    onToggle: { toggleTurnFold(closingTurn.firstSeq, anchor: .row(row.seq)) }
-                )
-            } else {
-                workDisclosure = nil
-            }
+            let showsTurnDuration = !turnsWithDisclosure.contains(closingTurn?.firstSeq ?? -1)
             // A turn's working, drawn as one line and whatever of it still has to be on screen.
             // See `TranscriptFold`, which holds every decision about where a turn's working starts
             // and ends and what may be hidden; what happens here is only the emitting.
+            var revealsRawTool = false
             if let at = folds.index(containing: index) {
+                // A silent result or notice between hidden calls can still land inside this
+                // activity span. It must not recreate the group's disclosure below a closed
+                // turn after the first visible call has already been hidden above.
+                if isCollapsed(folds.all[at].span.lowerBound) { continue }
                 // By index above and by value here, so the turn's own array of rows is taken up
                 // once per turn rather than once per row. See `TranscriptFold.Folds.index`.
                 if folds.all[at].firstSeq != foldSeq {
@@ -641,14 +662,15 @@ struct TranscriptListView: View {
                     foldSeq = work.firstSeq
                     // What the fold would hide if the reader had not opened it, which is what the
                     // line has to say either way, and whether it has anything to say at all.
-                    let would = disclosures.hiddenByWork[work.firstSeq] ?? []
-                    let turnIsOpen = disclosures.turnByWork[work.firstSeq]
-                        .map(unfoldedTurns.contains) ?? false
-                    hiddenIndices = unfolded.contains(work.firstSeq) || turnIsOpen ? [] : would
+                    let would = hiddenActivity[work.firstSeq] ?? []
+                    hiddenIndices = unfolded.contains(work.firstSeq) ? [] : would
                     let isFolded = !hiddenIndices.isEmpty
+                    let activityLabel = would.isEmpty
+                        ? nil : TranscriptActivityCache.label(for: work, in: rows)
                     out.append(foldEntry(
                         firstSeq: work.firstSeq,
                         hiding: isFolded ? would.count : work.rows.count,
+                        activityLabel: activityLabel,
                         showsMore: isFolded && would.count < work.rows.count,
                         isFolded: isFolded,
                         // A subagent's line is drawn where its rows are, under the call that
@@ -662,18 +684,18 @@ struct TranscriptListView: View {
                         session: sessionID
                     ))
                 }
+                revealsRawTool = unfolded.contains(folds.all[at].firstSeq)
                 // Skip completed actions individually so a pending command stays visible even
                 // when later commands have finished. Empty stream rows need no table entry either.
                 if !hiddenIndices.isEmpty,
-                   hiddenIndices.contains(index)
-                    || TranscriptRowInk.drawsNothing(kind: row.kind, payload: row.payload) { continue }
+                   hiddenIndices.contains(index) || drawsNothing { continue }
             }
             // A subagent's row, which the call that started it stands for. See "A subagent is one
             // row" in `TranscriptFold`, which also says what stays.
             if folds.absorbs(
                 index: index, seq: row.seq, parent: row.parentToolUseID, revealed: revealed
             ) { continue }
-            guard !TranscriptNoise.isHidden(row) else { continue }
+            guard routeNote != nil || !TranscriptNoise.isHidden(row) else { continue }
             // How much work the subagent this call started has done. In the key below, so a child
             // landing redraws this row where it stands instead of putting a row in the list.
             let subagentActions = row.kind == .toolUse ? folds.actions(underCall: row.refID) : nil
@@ -681,11 +703,13 @@ struct TranscriptListView: View {
             // count's reason: the row becomes openable where it stands.
             let subagentHasRun = row.kind == .toolUse && folds.hasRun(underCall: row.refID)
             let isExpanded = expanded.contains(row.seq)
+            let revealStage = revealedStages[row.seq] ?? 0
+            let summariseTool = row.kind == .toolUse && !revealsRawTool
             let responseCopyText = responseCopies[row.seq]
             let wasStopped = row.seq == stoppedTurnSeq
             // The echo already follows this footer. Waiting for its stored row to land added
             // the inter-turn gap halfway through the send and pushed the travelling bubble down.
-            let closesTranscript = row.kind == .result && row.seq == lastVisibleSeq && sending == nil
+            let closesTranscript = row.kind == .result && row.seq == closingSeq && sending == nil
             let stillRunning = closesTranscript ? backgroundWork : nil
             // The same fields `TranscriptRowView.==` compared, and for the same reason: the
             // payload is never read, because comparing it is 1.6MB of `Data` per pass.
@@ -694,16 +718,25 @@ struct TranscriptListView: View {
             // is built rather than baked in as this runs, and putting it in the key would rebuild
             // the cell again a fifth of a second later when the answer expired, throwing away the
             // settle it is meant to be showing. See `TranscriptArrivals`.
+            let routeChoices = routePlacement.offer?.sessionStartSeq == row.seq ? offeredChoices : nil
+            let limitHit = row.kind == .result ? limitHit(closing: index, in: rows) : nil
+            // Read only where the menu can appear, so the list does not follow every usage poll.
+            let offersAccounts = closesTranscript && row.isError && transcript.hasAccountsToOffer
             let key = TranscriptContentKey {
+                $0.combine(revealStage)
+                $0.combine(routeNote)
+                $0.combine(routeChoices)
                 $0.combine(row.id)
                 $0.combine(row.seq)
                 $0.combine(row.kind)
                 $0.combine(row.isError)
                 $0.combine(row.durationMS)
                 $0.combine(row.resultPayload?.count)
+                $0.combine(row.advisorUsage)
                 $0.combine(row.permissionDecision)
                 $0.combine(row.permissionNote)
                 $0.combine(isExpanded)
+                $0.combine(summariseTool)
                 $0.combine(row.parentToolUseID)
                 $0.combine(subagentActions)
                 $0.combine(subagentHasRun)
@@ -711,16 +744,17 @@ struct TranscriptListView: View {
                 $0.combine(wasStopped)
                 $0.combine(closesTranscript)
                 $0.combine(stillRunning)
-                $0.combine(workDisclosure?.firstSeq)
-                $0.combine(workDisclosure?.durationMS)
-                $0.combine(workDisclosure?.isExpanded)
+                $0.combine(closingTurn?.durationMS)
+                $0.combine(showsTurnDuration)
+                $0.combine(limitHit)
+                $0.combine(offersAccounts)
             }
             // Free, and no for the two kinds that make up most of a long session, so it is asked
             // here rather than inside the closure that runs per cell.
             let settles = TranscriptMotion.fadesOnArrival(row.kind)
             // What this row is worth before anybody draws it. Sixty per cent of a session draws
             // nothing, and the mean is a bad answer for every one of them: see `TranscriptRowInk`.
-            let blank = TranscriptRowInk.drawsNothing(kind: row.kind, payload: row.payload)
+            let blank = drawsNothing
             // Which cluster of heights this row is in, which is what every row above the reader is
             // drawn at until it is looked at. Free, and from the kind alone, for the reason the
             // line above is here rather than inside the closure. See `TranscriptRowShape`.
@@ -736,7 +770,6 @@ struct TranscriptListView: View {
                             // message. At the live end it keeps only the tight inset, so the
                             // duration sits evenly between its own rule and the composer rule.
                             TurnFooterView(
-                                rows: rows,
                                 row: row,
                                 worktree: home.worktree,
                                 permissionMode: permissionMode,
@@ -745,9 +778,9 @@ struct TranscriptListView: View {
                                 stillRunning: stillRunning,
                                 closesTranscript: closesTranscript,
                                 transcript: transcript,
-                                showsDuration: workDisclosure == nil,
+                                showsDuration: showsTurnDuration,
                                 durationMS: closingTurn?.durationMS,
-                                workDisclosure: workDisclosure
+                                limitHit: limitHit
                             )
                             .arrivingRow(settles && arrivals.isArriving(row.seq))
                             .padding(.horizontal, TranscriptLayout.inset)
@@ -760,48 +793,65 @@ struct TranscriptListView: View {
                     }
                 ))
             } else {
-                out.append(TranscriptTableEntry(
-                    id: .row(row.seq), contentKey: key, drawsNothing: blank, shape: shape,
-                    fixedHeight: TranscriptRowInk.isDefinitelySilent(kind: row.kind, payload: row.payload) ? 0 : nil,
-                    sentArrival: row.kind == .user ? transcript.messageArrivals.row(row.seq) : nil,
-                    content: {
-                        let content = TranscriptRowView(
-                            row: row,
-                            home: home,
-                            isExpanded: isExpanded,
-                            isNested: row.parentToolUseID != nil,
-                            subagentActions: subagentActions,
-                            subagentHasRun: subagentHasRun,
-                            runActions: runActions,
-                            responseCopyText: responseCopyText,
-                            projectName: projectName,
-                            onToggle: { toggle(row.seq) },
-                            onAnswer: { requestID, decision in
-                                Task { await transcript.answer(requestID: requestID, decision: decision) }
-                            }
-                        )
-                        // The arriving animation belongs to the bubble, not the earlier work.
-                        .arrivingRow(settles && arrivals.isArriving(row.seq))
-                        .messageArrival(transcript.messageArrivals.row(row.seq))
-                        if let workDisclosure {
-                            return AnyView(VStack(alignment: .leading, spacing: 0) {
-                                TranscriptFoldRowView(
-                                    label: workDisclosure.label,
-                                    isExpanded: workDisclosure.isExpanded,
-                                    showsSeparator: true,
-                                    onToggle: workDisclosure.onToggle
-                                )
-                                .padding(.bottom, Metrics.gutter)
-                                content
-                            }
-                            .padding(.horizontal, TranscriptLayout.inset)
-                            .frame(maxWidth: .infinity, alignment: .leading))
+                func drawn(_ part: AnswerPart?) -> AnyView {
+                    let content = TranscriptRowView(
+                        row: row,
+                        home: home,
+                        isExpanded: isExpanded,
+                        summariseTool: summariseTool,
+                        isNested: row.parentToolUseID != nil,
+                        smoothMarkdownHandoff: row.kind == .assistantText
+                            && arrivals.isArriving(row.seq)
+                            && transcript.messageArrivals.wasStreamedAssistant(row.seq),
+                        subagentActions: subagentActions,
+                        subagentHasRun: subagentHasRun,
+                        runActions: runActions,
+                        responseCopyText: responseCopyText,
+                        answerPart: part,
+                        projectName: projectName,
+                        revealStage: revealStage,
+                        onReveal: { reveal(row.seq, to: $0) },
+                        onToggle: { toggle(row.seq) },
+                        onAnswer: { requestID, decision in
+                            Task { await transcript.answer(requestID: requestID, decision: decision) }
+                        },
+                        routeNote: routeNote,
+                        routeChoices: routeChoices,
+                        onReroute: { route in
+                            Task { await transcript.rerunOpening(on: route) }
                         }
-                        return AnyView(content
-                            .padding(.horizontal, TranscriptLayout.inset)
-                            .frame(maxWidth: .infinity, alignment: .leading))
+                    )
+                    // The arriving animation belongs to the bubble, not the earlier work.
+                    .arrivingRow(settles && arrivals.isArriving(row.seq))
+                    .messageArrival(transcript.messageArrivals.row(row.seq))
+                    return AnyView(content
+                        .padding(.horizontal, TranscriptLayout.inset)
+                        .frame(maxWidth: .infinity, alignment: .leading))
+                }
+                // A long answer is drawn in parts, so scrolling past it builds what is on screen.
+                // The first part keeps the row's id, which places and search results name.
+                if let parts = TranscriptAnswerPartsCache.parts(of: row) {
+                    for (index, text) in parts.enumerated() {
+                        let part = AnswerPart(text: text, index: index, count: parts.count)
+                        out.append(TranscriptTableEntry(
+                            id: index == 0 ? .row(row.seq) : .answerPart(seq: row.seq, part: index),
+                            contentKey: TranscriptContentKey { $0.combine(key); $0.combine(index) },
+                            drawsNothing: blank, shape: shape,
+                            estimatedHeight: TranscriptLongAnswer.estimate(kind: row.kind, payloadBytes: text.utf8.count)
+                                .map { CGFloat($0) },
+                            content: { drawn(part) }
+                        ))
                     }
-                ))
+                } else {
+                    out.append(TranscriptTableEntry(
+                        id: .row(row.seq), contentKey: key, drawsNothing: blank, shape: shape,
+                        fixedHeight: TranscriptRowInk.isDefinitelySilent(kind: row.kind, payload: row.payload) ? 0 : nil,
+                        estimatedHeight: TranscriptLongAnswer.estimate(kind: row.kind, payloadBytes: row.payload.count)
+                            .map { CGFloat($0) },
+                        sentArrival: row.kind == .user ? transcript.messageArrivals.row(row.seq) : nil,
+                        content: { drawn(nil) }
+                    ))
+                }
             }
         }
 
@@ -839,11 +889,16 @@ struct TranscriptListView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                     )
                 }
+                let command = ShellCommand.split(sending.body)
                 let review = ReviewTurn.split(sending.body)
                 let turn = AttachmentTrailer.split(sending.body)
                 return AnyView(
                     Group {
-                        if let review {
+                        // The same reading `TranscriptRowView` takes of the stored turn, or the
+                        // raw tags flash up until the row the CLI echoes replaces this one.
+                        if let command {
+                            ShellCommandRowView(sent: command)
+                        } else if let review {
                             UserTurnRowView(
                                 text: review.message,
                                 reviewChips: review.chips,
@@ -890,8 +945,36 @@ struct TranscriptListView: View {
             fixedHeight: hasCompletedTurn ? 0 : nil,
             content: {
                 AnyView(
-                    StreamingTailView(transcript: transcript, hasCompletedTurn: hasCompletedTurn)
+                    StreamingTailView(
+                        transcript: transcript, hasCompletedTurn: hasCompletedTurn, column: columnActivity
+                    )
                         .frame(minHeight: activityMinimumHeight, alignment: .topLeading)
+                        .padding(.horizontal, TranscriptLayout.inset)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                )
+            }
+        ))
+
+        // A `!` command while it waits or runs, between what has been said and what is queued behind it,
+        // which is where its output will land. Always in the list and drawing nothing when there
+        // is none, like the singletons above, so a command starting is not an insertion.
+        let shellRun = transcript.shellRun
+        out.append(TranscriptTableEntry(
+            id: .shellRun,
+            contentKey: TranscriptContentKey {
+                $0.combine("shellRun")
+                $0.combine(transcript.session.id)
+                $0.combine(shellRun?.command)
+                $0.combine(shellRun?.isWaiting)
+                // Moves with every snapshot of the output, which arrives at most every 100ms, so
+                // the cell is measured again as it grows.
+                $0.combine(shellRun.map { $0.output.head.count + $0.output.tail.count + $0.output.droppedLines })
+            },
+            drawsNothing: shellRun == nil,
+            content: {
+                guard let shellRun else { return AnyView(EmptyView()) }
+                return AnyView(
+                    ShellCommandRowView(running: shellRun) { transcript.stopShellCommand() }
                         .padding(.horizontal, TranscriptLayout.inset)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 )
@@ -990,6 +1073,7 @@ struct TranscriptListView: View {
     private func foldEntry(
         firstSeq: Int,
         hiding: Int,
+        activityLabel: String?,
         showsMore: Bool,
         isFolded: Bool,
         isNested: Bool,
@@ -1003,6 +1087,7 @@ struct TranscriptListView: View {
                 $0.combine(session)
                 $0.combine(firstSeq)
                 $0.combine(hiding)
+                $0.combine(activityLabel)
                 $0.combine(showsMore)
                 $0.combine(isFolded)
                 $0.combine(isNested)
@@ -1021,7 +1106,7 @@ struct TranscriptListView: View {
                 guard shows else { return AnyView(EmptyView()) }
                 return AnyView(
                     TranscriptFoldRowView(
-                        label: TranscriptFold.label(hiding: hiding),
+                        label: activityLabel ?? TranscriptFold.label(hiding: hiding),
                         isExpanded: !isFolded,
                         isNested: isNested,
                         onToggle: { toggleFold(firstSeq) }
@@ -1029,6 +1114,43 @@ struct TranscriptListView: View {
                     // The same two insets every row in this list carries: one here, and one inside
                     // `transcriptRowFrame`. A fold's line drawn with only the inner one would sit
                     // a gutter to the left of the run it stands for.
+                    .padding(.horizontal, TranscriptLayout.inset)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                )
+            }
+        )
+    }
+
+    /// A completed turn's interim work, placed directly after its prompt. The final answer is
+    /// outside this disclosure, so closing it leaves the answer and any media below it visible.
+    private func turnFoldEntry(
+        firstSeq: Int,
+        durationMS: Int,
+        isExpanded: Bool,
+        shows: Bool,
+        session: SessionID
+    ) -> TranscriptTableEntry {
+        TranscriptTableEntry(
+            id: .turnFold(firstSeq),
+            contentKey: TranscriptContentKey {
+                $0.combine("turnFold")
+                $0.combine(session)
+                $0.combine(firstSeq)
+                $0.combine(durationMS)
+                $0.combine(isExpanded)
+                $0.combine(shows)
+            },
+            drawsNothing: !shows,
+            shape: .fold,
+            content: {
+                guard shows else { return AnyView(EmptyView()) }
+                return AnyView(
+                    TranscriptFoldRowView(
+                        label: TranscriptTurnFold.label(milliseconds: durationMS),
+                        isExpanded: isExpanded,
+                        showsSeparator: true,
+                        onToggle: { toggleTurnFold(firstSeq) }
+                    )
                     .padding(.horizontal, TranscriptLayout.inset)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 )
@@ -1051,31 +1173,21 @@ struct TranscriptListView: View {
             entries: entries,
             session: transcript.session.id,
             controller: controller,
+            heightMemory: memory.map { transcript.heightMemory(for: $0.pane) },
             scale: fontScale,
+            includesLiveEnd: drawnWindow.end >= transcript.rows.count,
             rowEnvironment: rowEnvironment,
             onGeometryChange: { measured($0) },
-            onSettled: {
-                remember()
-                scheduleHistoryPreparation()
-            },
+            onSettled: { remember() },
             onLiveScrollChange: { hasHold in
-                // **A hand on the wheel outranks anything this view asked for.** The follower is
-                // paused rather than stopped, and for the momentum too: a flick that lands near
-                // the live end is still the reader's own movement, and something pulling the last
-                // few points out from under it is the same interruption a drag would be.
-                follower.isPaused = hasHold
                 isLiveScrolling.value = hasHold
                 guard hasHold else { return }
-                isGrowing.value = false
                 // A card that stayed up while the content moved under it would be pointing at a
                 // chip that is no longer there.
                 hoverHost.request = nil
-                // And a view that goes on dragging somebody somewhere after they have grabbed it
-                // is the worst thing in this file.
-                scroller.stop()
-                follower.seekLiveEnd(false)
             },
-            onContentWillChange: { follower.nudge() },
+            travelsToEnd: { follower.travelsNow },
+            onTravel: { follower.wake() },
             quoteSelection: quoteSelection
         )
         // Text scrolling up used to be cut off hard against the tab strip, a line sliced through
@@ -1094,11 +1206,8 @@ struct TranscriptListView: View {
                 reduceMotion: reduceMotion,
                 onOpen: showPinnedQuestion
             )
+            .blursWhileFileDragged(into: transcript.session.id.rawValue)
         }
-        .overlay { minimap }
-        .onGeometryChange(for: Bool.self) {
-            TurnMinimap.fits(paneWidth: $0.size.width, measure: TranscriptLayout.conversationMeasure)
-        } action: { minimapFits = $0 }
         .overlay { TranscriptHoverOverlay(host: hoverHost) }
         .overlay {
             if showsPlaceholder {
@@ -1107,6 +1216,7 @@ struct TranscriptListView: View {
                     emptyState: emptyState,
                     onSuggestion: { prompt in Task { await transcript.submit(prompt) } }
                 )
+                    .blursWhileFileDragged(into: transcript.session.id.rawValue)
                     .padding(.bottom, composerRoom?.clearance ?? 0)
             }
         }
@@ -1115,11 +1225,21 @@ struct TranscriptListView: View {
         // settle to fire on.
         .onDisappear { setColumnActive(false) }
         .background { WorkspaceColumnActivitySignal(changed: setColumnActive) }
+        .onChange(of: transcript.session.id, initial: true) { _, _ in
+            conversationSelection.cancel()
+            conversationSelection.text = { [model = self.transcript] slice in
+                ConversationText.text(of: model.rows.lazy.map {
+                    TurnAnswer.Row(
+                        seq: $0.seq, kind: $0.kind, payload: $0.payload, isNested: $0.parentToolUseID != nil
+                    )
+                }, in: slice)
+            }
+        }
         .onChange(of: transcript.presentationRevision, initial: true) { _, _ in
-            updatePinnedQuestion()
-            position()
-            // A row arriving is another chance to notice that the window stops short of it.
-            growWindowDown()
+            updatePinnedQuestion(at: controller.topmostPlace)
+            // Only for a session that arrived empty: any other was opened by its arrival, and an
+            // opening decided here as well, before the load, gave two answers that then fought.
+            if arrivalSession == transcript.session.id { position() }
             trackArrivals()
             // **The runs are refreshed HERE, one pass behind the row that changed them, and that
             // is the whole reason folding costs no reload.** The pass above has already drawn the
@@ -1137,38 +1257,28 @@ struct TranscriptListView: View {
             let rescannedTurns = transcript.presentationTurnFolds()
             if rescannedTurns != turnFolds { turnFolds = rescannedTurns }
             turnFoldSession = transcript.session.id
-            turnFoldRevision = transcript.presentationRevision
             // An open live turn is useful while the reader is inspecting it. Once they are back at
             // the live end and more work arrives, it is a growing log again: keep the newest item
             // visible and return everything completed above it to the compact count.
             if atLiveEnd.value {
-                let refolded = TranscriptFold.refoldedAtLiveEnd(unfolded, in: rescanned)
+                let refolded = TranscriptFold.refoldedAtLiveEnd(
+                    unfolded, in: rescanned, keeping: openedHere
+                )
                 if refolded != unfolded { unfolded = refolded }
             }
-            // A row has landed, so the end of the content has moved. Between rows the tail grows
-            // without any of this being told, which is what `isStreaming` below is for.
-            follower.nudge()
         }
-        // Whether an answer is arriving, which is the one input the follower needs that moves
-        // while a turn runs. In a child rather than in an `onChange` here: the value expression of
-        // an `onChange` is evaluated inside the body it is written on, so this one made the list's
-        // whole `entries` pass a cost of the stream. See `TranscriptStreamingSignal`.
-        .background {
-            TranscriptStreamingSignal(transcript: transcript) { follower.isStreaming = $0 }
-        }
-        // The rest of what decides whether the follower may move anything, said out loud rather
+        // The rest of what decides whether a travel to the end may run, said out loud rather
         // than read from a body: it writes no state and reads none, so nothing else would tell it.
         // Both of these move when a person changes something about the window, which is not a
         // thing that happens while an answer arrives.
-        .onChange(of: activeState, initial: true) { _, state in
-            follower.isFrontmost = isVisible.value && state != .inactive
+        .background {
+            TranscriptWindowActivitySignal(follower: follower)
         }
         .onChange(of: reduceMotion, initial: true) { _, reduced in
             follower.travels = TranscriptFollow.travels(reduceMotion: reduced)
         }
-        // Asked for by the jump pill, and by every button that composes a turn: see
-        // `TranscriptModel.submit`, which bumps this so that what somebody just asked for is the
-        // thing they are looking at.
+        // An explicit request to see the newest row, including the jump pill. Sending a message
+        // leaves the reader's current position alone.
         .onChange(of: transcript.liveEndRequests, initial: true) { _, _ in
             honourLiveEndRequest()
         }
@@ -1178,19 +1288,19 @@ struct TranscriptListView: View {
             // conversation being left rather than the one being arrived at.
             remember()
             // Nothing owed to a conversation the pane has left.
-            scroller.stop()
             follower.stop()
             controller.releaseEnd()
             didPosition = false
             isLiveScrolling.value = false
             opening = nil
             scrollNavigation.pinnedQuestion = nil
-            scrollNavigation.currentTurnSeq = nil
             // The folds of the session being arrived at, which are its own and are usually none.
             let remembered = memory?.remembered(session: transcript.session.id)
             liveEndRequest = TranscriptLiveEndRequest(handled: remembered?.liveEndRequest ?? 0)
             expanded = remembered?.expanded ?? []
             unfolded = remembered?.unfolded ?? []
+            revealedStages = remembered?.revealedStages ?? [:]
+            openedHere = []
             unfoldedTurns = remembered?.unfoldedTurns ?? []
             setupLogOpen = nil
             folds = transcript.presentationFolds()
@@ -1198,7 +1308,6 @@ struct TranscriptListView: View {
             foldRevision = transcript.presentationRevision
             turnFolds = transcript.presentationTurnFolds()
             turnFoldSession = transcript.session.id
-            turnFoldRevision = transcript.presentationRevision
             // A session opens at its live end whatever the one being left was scrolled to, and the
             // anchor is read before the new rows arrive.
             geometry.isNearBottom = true
@@ -1208,16 +1317,11 @@ struct TranscriptListView: View {
             onScrolledUpChange?(false)
             drawn = Drawn(
                 session: transcript.session.id,
-                window: TranscriptResume.window(
-                    remembered,
-                    tailStart: TranscriptTail.start(in: transcript.rows.lazy.map(\.kind)),
-                    rowCount: transcript.rows.count
-                ),
+                window: .whole(rowCount: transcript.rows.count),
                 rowCount: transcript.rows.count
             )
             writingTo = memory.map { WriteTarget(memory: $0, session: transcript.session.id) }
             resumed = TranscriptResume.isResuming(remembered) ? transcript.session.id : nil
-            isGrowing.value = false
             topPlace.value = nil
             atLiveEnd.value = true
             // Nothing in the session being arrived at counts as having arrived. Cleared here as
@@ -1226,38 +1330,25 @@ struct TranscriptListView: View {
             arrivalSession = nil
         }
         .task(id: transcript.session.id) {
-            // **The table's half of the hand-off with the follower, and it is the argument the
-            // lazy stack made about `ScrollPosition` arriving in AppKit.**
-            //
-            // There, a position standing at `.bottom` was reapplied by SwiftUI on every layout
-            // pass that grew the content, so the follower's take-back was overwritten before it
-            // could be drawn and the edge had to be let go of while it drove. Here the standing
-            // instruction is this file's own, and the same two hand-offs settle the same fight:
-            // the follower says when it takes the view, and says when it has put it down.
-            // The controller rather than this view, for the reason the lazy stack captured a
-            // `State` box rather than `self`: the view holds the follower, the follower would hold
-            // the closure, and a pane torn down mid turn would leave both of them behind.
-            follower.onStart = { [controller] in controller.followerTookOver() }
-            follower.onStop = { [controller] in controller.followerHandedBack() }
-            follower.onRest = { [controller] in controller.goToEnd() }
+            // The controller rather than this view: the view holds the follower, the follower would
+            // hold the closure, and a pane torn down mid turn would leave both of them behind.
+            follower.onFrame = { [controller] in controller.advanceTravel(by: $0) }
+            follower.onHalt = { [controller] in controller.settleTravel() }
             await transcript.load()
-            // The window, now that there are rows to work it out from. The initialiser and the
-            // session's `onChange` both ran before this, and neither could name a tail.
+            // The window, now that the rows are loaded. The initialiser and the session's
+            // `onChange` both ran before this, against a session that had not loaded yet.
             drawn = Drawn(
                 session: transcript.session.id,
-                window: TranscriptResume.window(
-                    memory?.remembered(session: transcript.session.id),
-                    tailStart: TranscriptTail.start(in: transcript.rows.lazy.map(\.kind)),
-                    rowCount: transcript.rows.count
-                ),
+                window: .whole(rowCount: transcript.rows.count),
                 rowCount: transcript.rows.count
             )
             TranscriptDrawn.note(drawn.window.count, session: transcript.session.id)
             writingTo = memory.map { WriteTarget(memory: $0, session: transcript.session.id) }
-            // **And the positioning is owed again, because the one that has already run was run
-            // too early to mean anything.** `position` latches on `didPosition`, and the row
-            // count's `onChange` fires with `initial: true` before the load above has finished.
+            // **The opening is decided here, once, and applied a turn later.** Decided before the
+            // body runs so that `revealedSeqs` has unfolded the row it names by the time the
+            // scroll looks for it. Each run of this task is an arrival, so the latch is reset.
             didPosition = false
+            let decided = decideOpening()
             // Whatever the session arrived with, taken in without a settle. This runs whether or
             // not the row count changed, which matters: two sessions can hold the same number of
             // rows, and then nothing else would have told the tracker it is looking at a
@@ -1268,7 +1359,11 @@ struct TranscriptListView: View {
             await Task.yield()
             guard !Task.isCancelled else { return }
             adoptScrollView()
-            position()
+            if decided {
+                takeSearched()
+                open(opening)
+            }
+            SwitchTrace.mark("transcript.positioned", workspace: transcript.workspace?.id)
             // **The pane may be drawn again now.** It has been blank since the session changed:
             // its rows are in, its window is chosen and `position` has applied the placement, so
             // what fades in is already where the reader left it rather than at the top on its way
@@ -1282,54 +1377,28 @@ struct TranscriptListView: View {
             await Task.yield()
             guard !Task.isCancelled else { return }
             controller.arrived()
+            let shown = controller.geometry
+            let holdsEnd = controller.holdsEnd
+            let travelling = controller.isTravelling
+            Log.transcript.notice("""
+                revealed \(transcript.session.id.rawValue, privacy: .public) at \(shown.offset, privacy: .public) of \
+                \(shown.contentHeight, privacy: .public)pt, viewport \(shown.viewportHeight, privacy: .public)pt, \
+                holding the end: \(holdsEnd, privacy: .public), travelling: \(travelling, privacy: .public)
+                """)
+            SwitchTrace.mark("transcript.revealed", workspace: transcript.workspace?.id)
+            SwitchTrace.markOnScreen("transcript.revealed", workspace: transcript.workspace?.id)
 
-            // A pane coming back to a session it has drawn before is already in the window the
-            // reader was reading in and already where they left off, so none of the reveal below
-            // applies. Measured on a release build against a 3,848 row session: the reveal cost a
-            // 163ms to 169ms main thread block on every return.
-            guard resumed != transcript.session.id else {
-                arrivalSession = transcript.session.id
-                honourLiveEndRequest()
-                scheduleHistoryPreparation()
-                SwitchTrace.mark("transcript.window", workspace: transcript.workspace?.id)
-                SwitchTrace.markOnScreen("transcript.window", workspace: transcript.workspace?.id)
-                return
-            }
-
-            // A few hundred rows of history behind the tail, once the frame carrying the tail has
-            // been drawn. A wait rather than a yield, because a yield is the same run loop pass
-            // and would put the layout this exists to defer back on the frame it was taken off.
-            try? await Task.sleep(for: .milliseconds(100))
-            guard !Task.isCancelled else { return }
-            let settled = TranscriptWindow.settling(
-                from: drawn.window, rowCount: transcript.rows.count
-            )
-            drawn = Drawn(session: transcript.session.id, window: settled, rowCount: transcript.rows.count)
-            TranscriptDrawn.note(settled.count, session: transcript.session.id)
+            // The session has finished arriving, so from here on a row that turns up is a row the
+            // reader is watching turn up.
+            arrivalSession = transcript.session.id
+            // A session empty when it loaded may have taken its first row since.
+            position()
+            honourLiveEndRequest()
             SwitchTrace.mark("transcript.window", workspace: transcript.workspace?.id)
             SwitchTrace.markOnScreen("transcript.window", workspace: transcript.workspace?.id)
-            // Not an arrival. See `TranscriptLiveEndFollower.forget`.
-            follower.forget()
-            // **And the opening again, in one call rather than the stack's two.**
-            //
-            // The stack needed two because a `ScrollPosition` standing at `.bottom` could not be
-            // told `.bottom` again: the value had not changed, so SwiftUI had nothing to apply,
-            // and the transcript went blank behind four thousand rows of history it had just been
-            // handed. That argument is obsolete here, because a call on a table always acts and
-            // because the history goes in ABOVE the viewport and the table puts the reader back on
-            // the row they were on rather than at the point they were at. What is not obsolete is
-            // that the content it lands on has only just been handed over, and `open` says each
-            // destination twice on its own account for exactly that.
-            await Task.yield()
-            guard !Task.isCancelled else { return }
-            open(opening)
-            // The session has finished arriving, so from here on a row that turns up is a row the
-            // reader is watching turn up. The history that just landed is not one of them.
-            arrivalSession = transcript.session.id
-            honourLiveEndRequest()
-            scheduleHistoryPreparation()
-            SwitchTrace.mark("transcript.history", workspace: transcript.workspace?.id)
-            SwitchTrace.markOnScreen("transcript.history", workspace: transcript.workspace?.id)
+        }
+        .task(id: transcript.session.id) {
+            await transcript.watchStoredRows { isVisible.value }
         }
         // Deleting a queued message asks first, in the app's own confirmation. On the list rather
         // than on the row, so the question survives its row leaving, which is exactly what happens
@@ -1352,18 +1421,16 @@ struct TranscriptListView: View {
     /// A retained column stays in the hierarchy while another workspace is in front. Preserve its
     /// table, but stop everything whose only owner is a visible reader.
     private func setColumnActive(_ active: Bool) {
+        let wasActive = isVisible.value
         isVisible.value = active
         controller.setColumnActive(active)
-        follower.isFrontmost = active && activeState != .inactive
+        follower.isColumnActive = active
         guard active else {
             remember()
-            scroller.stop()
             follower.stop()
-            isGrowing.value = false
             return
         }
-        follower.nudge()
-        scheduleHistoryPreparation()
+        if !wasActive { Task { await transcript.reconcileStoredRows() } }
     }
 
     // MARK: - Geometry
@@ -1390,18 +1457,15 @@ struct TranscriptListView: View {
             floor: Self.bubbleFloor
         )
         if bubbleWidth.cap != cap { bubbleWidth.cap = cap }
-        reachToEnd.value = TranscriptGeometry.reach(
-            contentHeight: table.contentHeight,
-            viewportHeight: table.viewportHeight,
-            offset: table.offset
-        )
-        contentOffset.value = table.offset
-        if let place = controller.topmostPlace { topPlace.value = place }
-        updatePinnedQuestion()
-        atLiveEnd.value = table.isAtEnd || controller.holdsEnd || follower.isFollowing
-            || follower.isSeekingLiveEnd
+        let place = controller.topmostPlace
+        updatePinnedQuestion(at: place)
+        if TranscriptResume.measuresWriteTarget(writingTo: writingTo?.session, showing: transcript.session.id) {
+            contentOffset.value = table.offset
+            if let place { topPlace.value = place }
+            atLiveEnd.value = table.isAtEnd || controller.holdsEnd
+        }
 
-        var measured = TranscriptGeometry(
+        let measured = TranscriptGeometry(
             paneHeight: TranscriptGeometry.height(table.viewportHeight),
             isNearBottom: ScrollEnd.isAtEnd(
                 contentHeight: table.contentHeight,
@@ -1414,25 +1478,6 @@ struct TranscriptListView: View {
                 offset: table.offset
             )
         )
-        // **The end of what is drawn is not the end of the conversation.**
-        //
-        // A window that stops short of the live end is a scroll view whose content ends where the
-        // window does, and every measurement taken from that geometry says the reader has arrived
-        // at the end: the pill that offers to take them to the newest row is not drawn, the pane
-        // is written down as having been left at the live end, and the rows below are unreachable
-        // because the only thing that grows the window downwards is noticing that the reader wants
-        // them. Reported as "sometimes I cannot scroll to the end any more". So the geometry is
-        // corrected before anything reads it, and the correction is the truth: there is more below.
-        if drawn.session == transcript.session.id,
-           drawn.window.canGrowDown(rowCount: transcript.rows.count) {
-            measured.isNearBottom = false
-            measured.isFarFromEnd = true
-            // And the same correction to what is written down: a pane whose window stops short of
-            // the newest row is at the end of what is drawn rather than at the end of the
-            // conversation, and coming back to "the live end" from that is coming back somewhere
-            // else.
-            atLiveEnd.value = false
-        }
         // Written only on a change, because this runs on every frame of every scroll and each
         // write is a pass over this body. The report to the composer goes with it: one per frame
         // would put the jump pill's own state write on the scroll path.
@@ -1440,23 +1485,15 @@ struct TranscriptListView: View {
             geometry = measured
             onScrolledUpChange?(measured.isFarFromEnd)
         }
-
-        if table.offset < table.viewportHeight { growWindow() }
-        // A scroll that ended against the bottom of a short window is a reader asking for what is
-        // under it, and the geometry may not have CHANGED while they tried.
-        if measured.isNearBottom || table.contentHeight - table.viewportHeight - table.offset < 1 {
-            growWindowDown()
-        }
     }
 
-    /// Hands the glide and the follower the scroll view the table is in.
+    /// Hands the follower the scroll view the table is in.
     ///
     /// This replaces the zero sized view the lazy stack had to plant inside its scroll content so
     /// that `enclosingScrollView` had something to walk up from. There is no walking up any more:
     /// the table owns its `NSScrollView` and simply says which one it is.
     private func adoptScrollView() {
         let found = controller.scrollView
-        if scroller.scrollView !== found { scroller.scrollView = found }
         if follower.scrollView !== found { follower.scrollView = found }
     }
 
@@ -1481,10 +1518,8 @@ struct TranscriptListView: View {
     /// to see. So that one is taken to the row and left there.
     ///
     /// `wasAsked` separates the reader's own request from the log moving under them. The request
-    /// is obeyed wherever they are. A flush is obeyed only while `isNearBottom` still says they
-    /// are following along, which is the same test, at the same `ScrollEnd.threshold`, that decides
-    /// whether a running turn is followed. There is one rule about dragging a reader in this
-    /// window, and this is not a second one.
+    /// is obeyed wherever they are. A flush is obeyed only while `isNearBottom` says the reader is
+    /// still close enough to follow the setup log.
     private func showSetupLogEnd(wasAsked: Bool) {
         guard transcript.rows.isEmpty else {
             // The height of a row that has just unfolded 1,381 lines of log is not known until it
@@ -1510,89 +1545,13 @@ struct TranscriptListView: View {
             transcript.liveEndRequests, isReady: arrivalSession == transcript.session.id
         ) else { return }
         opening = .liveEnd
-        if atLiveEnd.value || controller.holdsEnd || follower.isFollowing {
-            // A send at the bottom extends the existing travel. Jumping to its new destination
-            // first used to race the follower and expose the whole bubble above the composer.
-            follower.nudge()
-        } else {
-            goToLiveEnd()
-        }
+        goToLiveEnd()
     }
 
-    /// Takes the reader back to the newest row, which is what the jump pill asks for, and what
-    /// every button that composes a turn asks for through `TranscriptModel.submit`.
-    ///
-    /// **The travel is a scroll rather than a jump, and the length of it is nearly the same however
-    /// far it has to go.** See `TranscriptMotion.liveEndMove` for that argument. What belongs here
-    /// is why it is safe: the table knows where every row is, so a travel to the end costs one
-    /// arithmetic rather than realising every row between here and there, which is what made the
-    /// same movement over a `LazyVStack` a thing to be careful with.
-    ///
-    /// **And it ends by asking to BE at the end rather than by arriving there**, which is the
-    /// whole of what was wrong with the first version. The end moves while the travel is in the
-    /// air: a running turn grows the tail, the rows the travel lands among are drawn and turn out
-    /// to be taller than they were measured at, and a window that has just been moved to the tail
-    /// has not been laid out at all. Each of those leaves a scroll that was correct when it was
-    /// issued a few hundred points short, and short of the end is exactly the state the reader
-    /// pressed the pill to get out of. `goToEnd` is a standing instruction rather than a movement.
+    /// Takes the reader straight to the newest row when they press the jump pill. `goToEnd` holds
+    /// that position while the tail and newly realised rows change height.
     private func goToLiveEnd() {
-        scroller.stop()
-        follower.seekLiveEnd(true)
-        // The live end has to be IN the window before anything can travel to it, and a reader far
-        // enough from the end to press this is often reading a window that does not hold it.
-        if drawn.session == transcript.session.id,
-           drawn.window.canGrowDown(rowCount: transcript.rows.count) {
-            drawn.window = TranscriptWindow.liveEnd(rowCount: transcript.rows.count)
-            drawn.rowCount = transcript.rows.count
-            TranscriptDrawn.note(drawn.window.count, session: transcript.session.id)
-            // **No travel when the window moved.** The rows a glide would pass through are not in
-            // the table yet: they go in on the next pass over this body, and a travel aimed at the
-            // end of the content as it stands now is aimed at a row that is about to be somewhere
-            // else entirely. The standing instruction is what makes the arrival stick once they
-            // have landed.
-            controller.goToEnd()
-            follower.seekLiveEnd(false)
-            return
-        }
-
-        switch TranscriptMotion.liveEndMove(
-            distance: reachToEnd.value, reduceMotion: reduceMotion
-        ) {
-        case .jump:
-            controller.goToEnd()
-            follower.seekLiveEnd(false)
-        case .glide(let seconds):
-            // Let go of the end first, or the instruction and the travel are two things moving the
-            // same clip view. AppKit rather than `withAnimation`: `TranscriptLiveEndScroller`
-            // carries the frame timings that settled that.
-            controller.releaseEnd()
-            guard scroller.glide(
-                seconds: seconds, completion: { [controller, follower] in
-                    controller.goToEnd()
-                    follower.seekLiveEnd(false)
-                }
-            ) else {
-                controller.goToEnd()
-                follower.seekLiveEnd(false)
-                return
-            }
-        }
-    }
-
-    /// The strip of turns in the margin, clear of the pinned question above and the composer below.
-    @ViewBuilder
-    private var minimap: some View {
-        if minimapFits {
-            let turns = transcript.turns()
-            if turns.count >= TurnMinimap.minimumTurns {
-                TranscriptTurnMinimapOverlay(
-                    turns: turns,
-                    navigation: scrollNavigation,
-                    clearance: composerRoom?.clearance ?? 0,
-                    onOpen: showPinnedQuestion
-                )
-            }
-        }
+        controller.goToEnd()
     }
 
     /// Where a passage selected in this conversation is quoted. Only where there is a composer to
@@ -1606,28 +1565,12 @@ struct TranscriptListView: View {
 
     /// Returns to the full user bubble represented by the compact header.
     private func showPinnedQuestion(_ question: PinnedQuestion) {
-        let rows = transcript.rows
-        guard let index = TranscriptWindow.index(
-            ofSeqAtOrAfter: question.seq, in: rows.lazy.map(\.seq)
-        ) else { return }
+        guard TranscriptWindow.index(
+            ofSeqAtOrAfter: question.seq, in: transcript.rows.lazy.map(\.seq)
+        ) != nil else { return }
 
-        scroller.stop()
         follower.stop()
         controller.releaseEnd()
-
-        if drawn.session != transcript.session.id
-            || index < drawn.window.start
-            || index >= drawn.window.end {
-            let tailStart = drawn.session == transcript.session.id ? drawn.window.start : rows.count
-            drawn = Drawn(
-                session: transcript.session.id,
-                window: TranscriptWindow.opening(
-                    rowCount: rows.count, tailStart: tailStart, mustReach: index
-                ),
-                rowCount: rows.count
-            )
-            TranscriptDrawn.note(drawn.window.count, session: transcript.session.id)
-        }
 
         Task { @MainActor in
             await Task.yield()
@@ -1644,16 +1587,12 @@ struct TranscriptListView: View {
     /// Updates the compact header only when the reader crosses a user-turn boundary. The geometry
     /// callback reaches this every frame, but the binary lookup and one equality check do not make
     /// scrolling invalidate the transcript.
-    private func updatePinnedQuestion() {
-        guard let place = controller.topmostPlace,
+    private func updatePinnedQuestion(at place: (seq: Int, part: Int, delta: CGFloat)?) {
+        guard let place,
               let question = transcript.pinnedQuestion(atOrBefore: place.seq)
         else {
             if scrollNavigation.pinnedQuestion != nil { scrollNavigation.pinnedQuestion = nil }
-            if scrollNavigation.currentTurnSeq != nil { scrollNavigation.currentTurnSeq = nil }
             return
-        }
-        if scrollNavigation.currentTurnSeq != question.seq {
-            scrollNavigation.currentTurnSeq = question.seq
         }
 
         // A long user turn can fill most of the pane after its top has scrolled away. Pinning a
@@ -1664,53 +1603,62 @@ struct TranscriptListView: View {
         if scrollNavigation.pinnedQuestion != next { scrollNavigation.pinnedQuestion = next }
     }
 
-    /// Where a session opens: on the first thing the reader has not read, which is the whole point
-    /// of leaving a session and coming back to it, and otherwise on its live end.
+    /// Decides and applies the opening in one go, for a session whose first row turned up after
+    /// it had arrived. An arrival decides and opens a turn apart: see the `task` above.
     private func position() {
-        guard !transcript.rows.isEmpty, !didPosition else { return }
+        guard decideOpening() else { return }
+        takeSearched()
+        open(opening)
+    }
+
+    /// Where a session opens: on a row the reader searched for, else where they left it, else on
+    /// its live end. Once per arrival: decided before the load and again after it, the two
+    /// answers differed and the first replayed over the second.
+    private func decideOpening() -> Bool {
+        guard !transcript.rows.isEmpty, !didPosition else { return false }
+        let openingWindow = drawnWindow
         didPosition = true
 
         // The window this opening is resolved against, pinned before anything below can take the
-        // reason for it away. `drawnWindow` moves to hold a search result or an unread mark, and
-        // both of those are gone moments from now.
-        drawn = Drawn(session: transcript.session.id, window: drawnWindow, rowCount: transcript.rows.count)
+        // reason for it away. `drawnWindow` moves to hold a search result, and that is gone
+        // moments from now.
+        drawn = Drawn(session: transcript.session.id, window: openingWindow, rowCount: transcript.rows.count)
         TranscriptDrawn.note(drawn.window.count, session: transcript.session.id)
 
         // A pane coming back to a session it has already drawn is put back where the reader left
-        // it, and none of the three openings below applies: they are all answers to "where should
-        // somebody arriving at this conversation start reading", and this reader is not arriving.
-        switch TranscriptResume.placement(
-            for: memory?.remembered(session: transcript.session.id),
-            rowCount: transcript.rows.count
-        ) {
+        // it, unless they searched for a row. The result is only read here: see `takeSearched`.
+        let remembered = memory?.remembered(session: transcript.session.id)
+        let placement = TranscriptResume.placement(
+            for: remembered, rowCount: transcript.rows.count, searched: searchedSeq
+        )
+        defer {
+            Log.transcript.notice("""
+                opened \(transcript.session.id.rawValue, privacy: .public) at \
+                \(opening.map { String(describing: $0) } ?? "nowhere", privacy: .public) from \(String(describing: placement), privacy: .public); \
+                remembered: \(remembered != nil, privacy: .public), \
+                unread \(transcript.firstUnreadSeq ?? -1, privacy: .public) of \(transcript.rows.count, privacy: .public) rows
+                """)
+        }
+        switch placement {
         case .liveEnd:
             opening = .liveEnd
         case .offset(let y):
             opening = .offset(y)
-        case .row(let seq, let delta):
+        case .row(let seq, let part, let delta):
             // The row the reader had at the top of the pane, put back where it was rather than at
             // the top of the pane: an answer two thousand points tall read half way down is a
             // place, and `.top` on its row is that answer's first line. Not centred either, which
             // is what a search result gets, because a search result is a row somebody is being
             // shown rather than a place somebody is being put back.
-            opening = .rowOffset(seq, delta)
-        case .first:
-            // A search result outranks both of the others. Somebody who clicked a line of a
-            // transcript in the search screen asked for that line. Centred rather than at the top,
-            // because the sentence usually needs the turn around it to make sense.
-            // A search result is always a row in a workspace's transcript, because search is
-            // over workspaces. A chat with none has nothing to be taken.
-            if let workspaceID = transcript.workspace?.id,
-               let target = app.takeTranscriptTarget(for: workspaceID) {
-                opening = .row(target.seq, .center)
-            } else if let unread = transcript.firstUnreadSeq, unread != transcript.rows.first?.seq {
-                opening = .row(unread, .top)
-            } else {
-                opening = .liveEnd
-            }
+            opening = .rowOffset(seq, part, delta)
+        case .searched(let seq):
+            // Somebody who clicked a line of a transcript in the search screen asked for that
+            // line. Centred rather than at the top, because the sentence usually needs the turn
+            // around it to make sense.
+            opening = .row(seq, .center)
         }
-        open(opening)
         Task { await transcript.markAllRead() }
+        return true
     }
 
     /// Puts the view where the session was opened.
@@ -1724,10 +1672,11 @@ struct TranscriptListView: View {
         switch opening {
         case .row(let seq, let anchor):
             controller.scroll(to: .row(seq), anchor: anchor)
-        case .rowOffset(let seq, let delta):
-            controller.scroll(to: .row(seq), delta: CGFloat(delta))
+        case .rowOffset(let seq, let part, let delta):
+            let entry: TranscriptEntryID = part == 0 ? .row(seq) : .answerPart(seq: seq, part: part)
+            controller.scroll(to: entry, delta: CGFloat(delta))
         case .liveEnd:
-            controller.goToEnd()
+            goToLiveEnd()
         case .offset(let y):
             controller.scroll(toY: y)
         case nil:
@@ -1757,135 +1706,25 @@ struct TranscriptListView: View {
         else { return }
         let place = topPlace.value
         let rowCount = transcript.rows.count
-        let rememberedWindow: TranscriptWindow
-        if atLiveEnd.value {
-            rememberedWindow = .liveEnd(rowCount: rowCount)
-        } else if let seq = place?.seq,
-                  let index = TranscriptWindow.index(
-                      ofSeqAtOrAfter: seq, in: transcript.rows.lazy.map(\.seq)
-                  ) {
-            rememberedWindow = .opening(
-                rowCount: rowCount,
-                tailStart: max(0, rowCount - TranscriptWindow.settled),
-                mustReach: index
-            )
-        } else {
-            rememberedWindow = drawn.window
-        }
         target.memory.remember(
             TranscriptPaneState(
                 expanded: expanded,
                 unfolded: unfolded,
+                revealedStages: revealedStages,
                 unfoldedTurns: unfoldedTurns,
                 offset: contentOffset.value,
                 // The row at the top of the pane and how far into it the reader was, which is the
                 // place; the offset above is what answers when there is no row to name.
                 anchorSeq: place?.seq,
+                anchorPart: place?.part ?? 0,
                 anchorDelta: Double(place?.delta ?? 0),
                 isAtLiveEnd: atLiveEnd.value,
                 rowCount: rowCount,
-                // Idle preparation may have filled the whole table. Remember only the reader's
-                // neighbourhood so returning from another tab does not rebuild thousands of
-                // entries before the pane can appear.
-                drawn: rememberedWindow,
+                drawn: .whole(rowCount: rowCount),
                 liveEndRequest: liveEndRequest.handled
             ),
             session: target.session
         )
-    }
-
-    /// Puts the rest of the conversation back, a chunk at a time, below what is drawn.
-    ///
-    /// The mirror of `growWindow` and much the simpler half. Nothing moves when content is added
-    /// under the viewport, so there is no anchor to arrange and no flag to hold.
-    private func growWindowDown() {
-        guard drawn.session == transcript.session.id,
-              drawn.window.canGrowDown(rowCount: transcript.rows.count)
-        else { return }
-        drawn.window = drawnWindow.grownDown(rowCount: transcript.rows.count)
-        drawn.rowCount = transcript.rows.count
-        TranscriptDrawn.note(drawn.window.count, session: transcript.session.id)
-    }
-
-    /// More history, above what is drawn.
-    ///
-    /// **No bottom anchor, which is the single clearest win in the move to a table.** Over a lazy
-    /// stack this had to hand the scroll view `defaultScrollAnchor(.bottom, for: .sizeChanges)`
-    /// for the one update that grew it, because an offset measured from the top of a document that
-    /// has just become several hundred rows taller names somewhere else entirely. Here the rows go
-    /// in above the reader and the table puts them back on the row they were on. See
-    /// `TranscriptAnchor`, where the arithmetic is, and its test, which is that bug written down.
-    private func growWindow() {
-        // **Only once the session has finished arriving, and this is the whole of why the first
-        // build of the window measured worse than no window at all.** A list is at offset nought
-        // for the moments between being built and being put on its live end, and offset nought is
-        // "near the top" by any definition: measured with `--frame-probe`, the arrival alone grew
-        // the window four times and the list ended up holding all 1,582 rows of the session.
-        //
-        // The live end is checked as well, because a session whose window is shorter than the pane
-        // is at its top and its bottom at once, and growing it would add rows above a reader who
-        // is reading the newest one. And `isGrowing`, because this is asked on every frame of a
-        // scroll that is near the top, and without it the window takes a chunk per frame. That
-        // flag is a box rather than `@State` for the reason written where it is declared: clearing
-        // it used to cost a rebuild of every entry in the window.
-        guard arrivalSession == transcript.session.id,
-              !geometry.isNearBottom,
-              drawn.session == transcript.session.id,
-              drawn.window.canGrowUp,
-              !isGrowing.value
-        else { return }
-        isGrowing.value = true
-        drawn.window = drawn.window.grownUp()
-        TranscriptDrawn.note(drawn.window.count, session: transcript.session.id)
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(120))
-            isGrowing.value = false
-        }
-    }
-
-    /// Hands the table another chunk before the reader reaches it.
-    ///
-    /// `onSettled` only arrives after the clip view has been quiet for 150ms and after a live
-    /// gesture has ended. Growing here therefore pays the entry diff, row insertion and initial
-    /// height estimates while nobody is waiting on a scroll frame. Long conversations fill one
-    /// bounded chunk at a time until the table knows all of their rows.
-    ///
-    /// `growWindow` above stays as the fallback for a reader who starts moving before this idle
-    /// preparation has reached the beginning. It should become rare rather than becoming a hard
-    /// stop at the top of the prepared history.
-    private func prepareHistoryWhileIdle() {
-        guard drawn.session == transcript.session.id,
-              isVisible.value,
-              !isGrowing.value,
-              !isLiveScrolling.value,
-              arrivalSession == transcript.session.id,
-              drawn.window.canGrowUp
-        else { return }
-        isGrowing.value = true
-        Task { @MainActor in
-            // `onSettled` comes from an NSTableView delegate callback. Leave that callback before
-            // changing the table's rows, or AppKit correctly diagnoses a reentrant delegate pass.
-            await Task.yield()
-            while isGrowing.value,
-                  isVisible.value,
-                  arrivalSession == transcript.session.id,
-                  drawn.session == transcript.session.id,
-                  let prepared = drawn.window.preparedHistory(afterArrival: true) {
-                drawn.window = prepared
-                TranscriptDrawn.note(prepared.count, session: transcript.session.id)
-                try? await Task.sleep(for: .milliseconds(180))
-            }
-            isGrowing.value = false
-        }
-    }
-
-    /// Gives the arrival's own positioning and geometry callbacks time to finish first. One of
-    /// those callbacks may perform the ordinary near-top growth and hold `isGrowing` briefly.
-    private func scheduleHistoryPreparation() {
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(250))
-            prepareHistoryWhileIdle()
-        }
     }
 
     // MARK: - Arrivals
@@ -1910,35 +1749,38 @@ struct TranscriptListView: View {
     /// A group opening adds rows and closing removes them. Tell the table this is a reader-driven
     /// change so it can cross-fade those rows without applying that effect to live arrivals.
     private func toggleFold(_ firstSeq: Int) {
-        // A disclosure click is the reader taking the view. Stop any live-end travel first, then
-        // hold the clicked fold line in place while its children enter or leave below it.
-        scroller.stop()
+        // A disclosure click is the reader taking the view. Hold the clicked fold line in place
+        // while its children enter or leave below it.
         follower.stop()
         controller.willChangeFoldRows(.fold(firstSeq))
         if unfolded.contains(firstSeq) {
             unfolded.remove(firstSeq)
+            openedHere.remove(firstSeq)
         } else {
             unfolded.insert(firstSeq)
+            openedHere.insert(firstSeq)
         }
         // Written down at once, for the reason `toggle` gives: opening a run to read it and
         // switching tab to look at what it did is one gesture.
         remember()
     }
 
-    /// Open or close every action group in this completed turn, leaving its prose in place.
-    private func toggleTurnFold(_ firstSeq: Int, anchor: TranscriptEntryID) {
-        scroller.stop()
+    /// Open or close the interim work of a completed turn beneath its prompt.
+    private func toggleTurnFold(_ firstSeq: Int) {
         follower.stop()
-        controller.willChangeFoldRows(anchor)
-        if unfoldedTurns.remove(firstSeq) != nil {
-            if let turn = turnFolds.all.first(where: { $0.firstSeq == firstSeq }) {
-                for work in folds.all where turn.span.contains(work.span.lowerBound) {
-                    unfolded.remove(work.firstSeq)
-                }
-            }
-        } else {
+        controller.willChangeFoldRows(.turnFold(firstSeq))
+        if unfoldedTurns.remove(firstSeq) == nil {
             unfoldedTurns.insert(firstSeq)
         }
+        remember()
+    }
+
+    /// A long sent message revealed further or folded back, which the table animates and anchors
+    /// as it does a fold. See `toggle`.
+    private func reveal(_ seq: Int, to stage: Int) {
+        follower.stop()
+        controller.willUnfold(.row(seq))
+        revealedStages[seq] = stage == 0 ? nil : stage
         remember()
     }
 
@@ -1949,6 +1791,7 @@ struct TranscriptListView: View {
         // row is remeasured and the table is told a number. So the table is warned that the next
         // height change on this row is one the reader asked for, and it animates that one and
         // nothing else. See `TranscriptTable.Coordinator.willUnfold`.
+        follower.stop()
         controller.willUnfold(.row(seq))
         if expanded.contains(seq) {
             expanded.remove(seq)

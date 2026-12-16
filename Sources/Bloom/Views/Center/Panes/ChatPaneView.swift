@@ -63,11 +63,19 @@ struct ChatPaneView: View {
     }
 
     var body: some View {
-        TranscriptView(
-            transcript: transcript,
-            isRunningSetup: model.isRunningSetup,
-            memory: model.transcriptMemory(pane: pane)
-        ) { isTranscriptScrolledUp = $0 }
+        VStack(spacing: 0) {
+            // Above the transcript rather than over it, so it pushes the setup log down. See
+            // `OpeningRouteCard`.
+            if let route = model.openingRoute, route.sessionID == transcript.session.id {
+                OpeningRouteCard(route: route, transcript: transcript) { model.openingRoute = nil }
+            }
+
+            TranscriptView(
+                transcript: transcript,
+                isRunningSetup: model.isRunningSetup,
+                memory: model.transcriptMemory(pane: pane)
+            ) { isTranscriptScrolledUp = $0 }
+        }
         .environment(\.composerRoom, room)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .overlay {
@@ -75,6 +83,7 @@ struct ChatPaneView: View {
                 .padding(.bottom, room.clearance)
                 .allowsHitTesting(false)
         }
+        .overlay { FileDropChatCue(sessionKey: transcript.session.id.rawValue) }
         .overlay(alignment: .bottom) {
             ComposerDock(
                 showsJumpToNewest: isTranscriptScrolledUp,

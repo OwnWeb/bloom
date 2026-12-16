@@ -1,7 +1,7 @@
 import SwiftUI
 import BloomCore
 
-/// The centre pane when nothing is selected: every workspace on this Mac, newest first.
+/// The centre pane when nothing is selected: workspaces and conversations, newest first.
 ///
 /// **Why a flat list and not the grid of project blocks this replaced.** Grouping Home by project
 /// duplicated the sidebar, which is two hundred points to the left, always on screen, and already
@@ -31,11 +31,25 @@ import BloomCore
 struct HomeView: View {
     @Environment(AppModel.self) private var app
 
+    /// Whether Home is the pane the window is showing.
+    ///
+    /// `DetailColumn` keeps Home mounted behind the other panes once it has been visited, because
+    /// tearing its `List` down during a live resize aborts the app (see `HomePresence`). So this
+    /// view is no longer thrown away when the selection leaves, and everything that used to happen
+    /// once per visit because the view was new happens on this turning true instead: see `arrive`.
+    /// While it is false Home rebuilds nothing, offers nothing to the menu bar and takes no
+    /// keyboard.
+    var isPresented = true
+
     /// Archived workspaces, which `AppModel` deliberately does not hold: it lists active ones so
     /// the sidebar cannot show a worktree that no longer exists. Home is the one screen that has
     /// to be able to look at them, so it asks `AppModel` for them, once, rather than per row.
     @State private var archived: [Workspace] = []
+    @State private var archivedConversations: [Session] = []
+    @State private var deletingConversation: Session?
+    @State private var archivingConversation: Session?
     @State private var listing = HomeListing.empty
+    @State private var mixedGroups: [HomeMixedGroup] = []
     /// The list's own selection, not the app's. Writing to `app.selection` would navigate away
     /// from Home, so arrowing down the list would open every workspace it passed.
     @State private var selected: WorkspaceID?
@@ -53,15 +67,10 @@ struct HomeView: View {
     /// Whether the list has already been handed the keyboard on this visit to Home.
     ///
     /// Held out here rather than beside the `.task` that reads it, because that task belongs to
-    /// the table and the table is not what a visit to Home is: the pane draws either the empty
-    /// state or the list, so a search whose results arrive after its names have stopped matching
-    /// destroys the table and builds another one. This state sits above that swap and is reset
-    /// only when `HomeView` itself is rebuilt, which is when the selection leaves Home and comes
-    /// back. See `HomeListKeyboard`.
+    /// the table and the table is not what a visit to Home is. This state is reset only when a
+    /// visit starts, which is when the selection comes back to Home. See `HomeListKeyboard` and
+    /// `arrive`.
     @State private var hasClaimedKeyboard = false
-    /// The row under the pointer, held here rather than in each row, so crossing the pane lights
-    /// one row at a time and a hover invalidates the list rather than nothing at all.
-    @State private var hovered: WorkspaceID?
     /// The id of the row being renamed in place, shared across the whole list so only one field
     /// can ever be open. The same arrangement the sidebar's rows use.
     @State private var renaming: WorkspaceID?
@@ -81,19 +90,25 @@ struct HomeView: View {
     /// Whether a `VACUUM` is running. It is seconds of the store actor answering nothing, so the
     /// button says so rather than looking like it did not take the click.
     @State private var isCompacting = false
+    /// The age choices for removing archived images, measured beside the footprints.
+    @State private var imageOptions: [ArchivedImageCleanup.Option] = []
+    /// The choice waiting to be confirmed.
+    @State private var removingImages: ArchivedImageCleanup.Option?
+    /// Whether the images are being stripped and the database compacted, which is a minute.
+    @State private var isRemovingImages = false
 
     /// Which rows have just been added to the list, so they can fade in rather than appear. The
     /// same tracker and the same rules as the sidebar's, which is what stops one workspace
     /// arriving two different ways in two lists on the same screen.
     ///
-    /// Reset with the view, which is exactly what is wanted. `HomeView` is rebuilt every time the
-    /// selection leaves Home and comes back, and `RowArrival` says nothing arrives into a list it
-    /// has never seen anything in, so coming back to Home lands its forty rows in silence.
+    /// Reset at the start of every visit, which is exactly what is wanted: `RowArrival` says
+    /// nothing arrives into a list it has never seen anything in, so coming back to Home lands its
+    /// forty rows in silence. See `arrive`.
     @State private var arrival = RowArrival<WorkspaceID>()
 
-    /// Held by `AppModel` rather than by this view, which is thrown away and rebuilt every time
-    /// the selection leaves Home and comes back. A filter in `@State` would be cleared by opening
-    /// any workspace at all.
+    /// Held by `AppModel` rather than by this view, so the filter is the app's and not this tree's:
+    /// the same filter holds whether Home was kept behind a workspace or built fresh in a new
+    /// window.
     private var filter: HomeFilter { app.homeFilter }
 
     var body: some View {
@@ -108,7 +123,7 @@ struct HomeView: View {
             if hasAnyWorkspace {
                 HomeBar(
                     repos: app.repos,
-                    counts: listing.counts,
+                    counts: displayCounts,
                     isSearching: listing.isSearching,
                     filter: $app.homeFilter
                 )
@@ -119,7 +134,7 @@ struct HomeView: View {
             // The counts, at the foot of the pane rather than at the trailing end of the strip,
             // beside the rows they are about. See `HomeStatusBar`.
             if hasAnyWorkspace, !summary.isEmpty {
-                HomeStatusBar(summary: summary, compaction: compaction)
+                HomeStatusBar(summary: summary, compaction: compaction, imageCleanup: imageCleanup)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -130,11 +145,12 @@ struct HomeView: View {
         // greyed out on the screen that lists every workspace on the Mac. On the whole pane rather
         // than on the list, so the row still answers while the keyboard is in the search field, as
         // it does in Mail. See `FocusedMenuValues`.
-        .focusedValue(\.focusedWorkspaceRow, focusedRow)
+        .focusedValue(\.focusedWorkspaceRow, isPresented ? focusedRow : nil)
         // Rename from the menu bar. Ignored for a workspace this list is not drawing, so the
         // sidebar and Home can both listen to one post.
         .onReceive(NotificationCenter.default.publisher(for: .bloomRenameWorkspace)) { note in
-            guard let raw = note.userInfo?[Notification.bloomWorkspaceIDKey] as? String,
+            guard isPresented,
+                  let raw = note.userInfo?[Notification.bloomWorkspaceIDKey] as? String,
                   let row = row(for: WorkspaceID(raw)), !row.isArchived else { return }
             renaming = row.id
         }
@@ -146,6 +162,10 @@ struct HomeView: View {
             archived = await app.archivedWorkspaces()
             await loadFootprints()
         }
+        .task(id: app.ask.archiveRevision) {
+            archivedConversations = await app.ask.archivedConversations()
+        }
+        .task { await app.ask.open() }
         .task { await keepAgesCurrent() }
         // The one irreversible act in the app, so it counts what would go rather than asking "are
         // you sure" over an unnamed quantity.
@@ -160,9 +180,58 @@ struct HomeView: View {
         } onConfirm: { deletion in
             Task { await delete(deletion) }
         }
+        .confirmation($removingImages) { option in
+            Confirmation(
+                title: option.confirmationTitle,
+                message: option.confirmationMessage,
+                confirmLabel: "Remove Images",
+                cancelLabel: "Cancel",
+                tone: .destructive
+            )
+        } onConfirm: { option in
+            Task { await removeImages(option) }
+        }
+        .confirmationDialog(
+            "Delete this conversation?",
+            isPresented: Binding(
+                get: { deletingConversation != nil },
+                set: { if !$0 { deletingConversation = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let conversation = deletingConversation {
+                Button("Delete Conversation", role: .destructive) {
+                    Task { await app.ask.deleteArchived(conversation.id) }
+                    deletingConversation = nil
+                }
+            }
+            Button("Cancel", role: .cancel) { deletingConversation = nil }
+        } message: {
+            Text("The transcript will be removed. Files in its folder are removed when no other conversation uses them.")
+        }
+        .confirmationDialog(
+            "Archive this conversation?",
+            isPresented: Binding(
+                get: { archivingConversation != nil },
+                set: { if !$0 { archivingConversation = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let conversation = archivingConversation {
+                Button("Archive Conversation") {
+                    Task { await app.ask.close(conversation.id) }
+                    archivingConversation = nil
+                }
+            }
+            Button("Cancel", role: .cancel) { archivingConversation = nil }
+        } message: {
+            Text("The conversation stays available in Archived. A running agent will stop.")
+        }
         .onChange(of: app.workspaces, initial: true) { _, _ in rebuild() }
         .onChange(of: app.repos) { _, _ in rebuild() }
         .onChange(of: archived) { _, _ in rebuild() }
+        .onChange(of: archivedConversations) { _, _ in rebuild() }
+        .onChange(of: app.ask.workspaceConversations) { _, _ in rebuild() }
         // The two halves of the running state, watched separately because they move separately:
         // a turn starting and a turn stopping to ask are different moments, and both change what
         // the "Needs you" and "Running" chips count.
@@ -186,79 +255,87 @@ struct HomeView: View {
             if old.query != new.query { app.searchTranscripts(new.query) }
         }
         .onChange(of: app.transcriptResults) { _, _ in rebuild(rescoped: true) }
-        .onAppear { app.searchTranscripts(app.homeFilter.query) }
+        .task(id: isPresented) { await arrive() }
+    }
+
+    /// What a visit to Home starts with, run whenever `isPresented` turns true.
+    ///
+    /// These used to happen because the view was new: the selection leaving Home threw the whole
+    /// tree away, so every visit built the list, its arrivals and its keyboard offer from nothing.
+    /// Home is kept now (see `HomePresence`), so the visit is started here instead, and the work it
+    /// skipped while out of sight is caught up in one rebuild.
+    private func arrive() async {
+        guard isPresented else {
+            // A list that is not on screen must not keep the keyboard it had: Return and Delete
+            // would still reach it. See `HomeListKeyboard`.
+            isListFocused = false
+            return
+        }
+        hasClaimedKeyboard = false
+        arrival = RowArrival()
+        rebuild()
+        app.searchTranscripts(app.homeFilter.query)
+        // A beat, so the table has laid out before the focus is aimed at it.
+        try? await Task.sleep(for: .milliseconds(50))
+        // And then only if there is still nobody the keyboard would be taken from. See
+        // `HomeListKeyboard`, which carries the whole sequence.
+        guard !Task.isCancelled, HomeListKeyboard.claims(
+            isPresented: isPresented,
+            searchFieldHasKeyboard: app.isSearchFieldFocused,
+            hasClaimed: hasClaimedKeyboard
+        ) else { return }
+        hasClaimedKeyboard = true
+        isListFocused = true
     }
 
     // MARK: - Body
 
-    @ViewBuilder
+    /// The list is always there, and the empty state is laid over it rather than swapped in for
+    /// it. Swapping destroyed the table every time a search emptied the pane, and destroying a
+    /// table while the window is in live resize is the crash on `HomePresence`.
     private var content: some View {
-        if let empty = emptyState {
-            empty
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-            list
-        }
+        let showsEmptyState = emptyState != nil && mixedGroups.isEmpty
+        return list
+            .opacity(showsEmptyState ? 0 : 1)
+            .accessibilityHidden(showsEmptyState)
+            .overlay {
+                if showsEmptyState, let empty = emptyState {
+                    empty
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
     }
 
     /// A real `List`, so the rows come with the things a hand-built stack never gets right: arrow
-    /// key navigation between rows and row recycling, which is what keeps five hundred workspaces
-    /// from being five hundred live views.
+    /// key navigation between rows and row recycling, which keeps hundreds of records from
+    /// being hundreds of live views.
     ///
     /// The date headings are ordinary rows rather than `Section` headers. As headers they pinned
     /// to the top and the rows slid underneath them, which reads as an index keeping your place in
-    /// a long document; this is a flat list of workspaces and there is no place to keep.
+    /// a long document; this is a flat list of work and conversations.
     ///
     /// The one thing it is NOT allowed to bring is its own selection fill. Under `.listStyle(.inset)`
     /// that is a full bleed bar of the system accent, which was a third selection treatment in a
     /// window that already has one. `HomeRowBackground` is painted over it.
     private var list: some View {
         List(selection: $selected) {
-            ForEach(listing.groups) { group in
-                Section {
-                    HomeGroupHeading(title: group.title)
-                        .listRowInsets(Self.rowInsets)
-                        .listRowBackground(Color.clear)
-                        .selectionDisabled()
-
-                    ForEach(group.rows) { row in
-                        HomeListRow(
-                            row: row,
-                            isRunning: app.isRunning(row.workspace),
-                            isAwaitingPermission: app.isAwaitingPermission(row.workspace),
-                            isStarting: app.isStarting(row.workspace),
-                            now: now,
-                            isRenaming: renaming == row.id,
-                            onCommitRename: { commitRename(row, to: $0) },
-                            onCancelRename: { closeField(of: row) }
-                        )
-                        // Innermost, on the drawing alone. Everything below this line is what the
-                        // list is told about the row, and a row that is fading in is still
-                        // selectable, clickable and right clickable throughout.
-                        .arrivingRow(arrival.isArriving(row.id))
-                        .tag(row.id)
-                        // Simultaneous rather than `onTapGesture`, so the list still takes the
-                        // click for itself: it is what moves the keyboard into the table, and
-                        // without it the arrow keys have no way of ever reaching these rows.
-                        .simultaneousGesture(TapGesture().onEnded { open(row) })
-                        .listRowInsets(Self.rowInsets)
-                        // Home's rows answered to the pointer with nothing at all: no tint under
-                        // it, and no menu on a right click, while the identical row in the sidebar
-                        // two hundred points to the left had both. See `HomeRowBackground` for why
-                        // the fill is drawn here rather than left to the list.
-                        .onHoverChange { hovered = $0 ? row.id : (hovered == row.id ? nil : hovered) }
-                        .listRowBackground(
-                            HomeRowBackground(
-                                isSelected: selected == row.id,
-                                isHovered: hovered == row.id
-                            )
-                        )
-                        .contextMenu {
-                            HomeRowMenu(row: row, onRename: { renaming = $0 }, onDelete: askToDelete)
-                        }
-                    }
-                }
-            }
+            HomeListRows(
+                groups: mixedGroups,
+                state: HomeListRowState(
+                    isPresented: isPresented,
+                    now: now,
+                    renaming: renaming,
+                    selected: selected,
+                    arriving: arrival.arriving,
+                    running: app.runningWorkspaceIDs,
+                    waiting: app.waitingWorkspaceIDs,
+                    starting: app.startHold
+                ),
+                rowInsets: Self.rowInsets,
+                workspaceRow: workspaceRow,
+                conversationRow: conversationRow
+            )
+            .equatable()
 
             transcriptResults
         }
@@ -266,19 +343,6 @@ struct HomeView: View {
         .settlesArrivals($arrival)
         .scrollContentBackground(.hidden)
         .focused($isListFocused)
-        .task {
-            // A beat, so the table exists before the focus is aimed at it.
-            try? await Task.sleep(for: .milliseconds(50))
-            // And then only if there is still nobody the keyboard would be taken from. This task
-            // runs whenever the TABLE is built, which a search does twice per character, so
-            // without the guard typing "df" ended with the caret in the results. See
-            // `HomeListKeyboard`, which carries the whole sequence.
-            guard HomeListKeyboard.claims(
-                searchFieldHasKeyboard: app.isSearchFieldFocused, hasClaimed: hasClaimedKeyboard
-            ) else { return }
-            hasClaimedKeyboard = true
-            isListFocused = true
-        }
         // Return opens whatever the arrow keys landed on. The list has the keyboard whenever the
         // arrow keys are doing anything, so this is where the key press arrives.
         .onKeyPress(.return) {
@@ -305,6 +369,37 @@ struct HomeView: View {
                 Task { await app.archive(row.workspace) }
             }
         }
+    }
+
+    private func workspaceRow(_ row: HomeRow) -> some View {
+        HomeWorkspaceListEntry(
+            row: row,
+            isRunning: app.isRunning(row.workspace),
+            isAwaitingPermission: app.isAwaitingPermission(row.workspace),
+            isStarting: app.isStarting(row.workspace),
+            now: now,
+            isRenaming: renaming == row.id,
+            isSelected: selected == row.id,
+            isArriving: arrival.isArriving(row.id),
+            rowInsets: Self.rowInsets,
+            onOpen: { open(row) },
+            onCommitRename: { commitRename(row, to: $0) },
+            onCancelRename: { closeField(of: row) },
+            onRename: { renaming = $0 },
+            onDelete: askToDelete
+        )
+        .tag(row.id)
+    }
+
+    private func conversationRow(_ conversation: Session) -> some View {
+        HomeConversationRow(
+            conversation: conversation,
+            onArchive: { archivingConversation = conversation },
+            onDelete: { deletingConversation = conversation }
+        )
+        .listRowInsets(Self.rowInsets)
+        .listRowBackground(Color.clear)
+        .selectionDisabled()
     }
 
     /// The second kind of result: workspaces whose transcript matched, with the best few lines
@@ -374,7 +469,8 @@ struct HomeView: View {
             listing: listing,
             filter: filter,
             projects: app.repos.count,
-            database: databaseSize
+            database: databaseSize,
+            conversationCount: homeConversations.count
         )
     }
 
@@ -389,8 +485,46 @@ struct HomeView: View {
         }
     }
 
+    /// Shown with the Archived chip lit, like the compaction offer, and only once some choice
+    /// would actually remove something.
+    private var imageCleanup: HomeStatusBar.ImageCleanup? {
+        guard filter.scope.showsFootprints, imageOptions.contains(where: { $0.bytes > 0 }) else {
+            return nil
+        }
+        return HomeStatusBar.ImageCleanup(options: imageOptions, isRunning: isRemovingImages) { option in
+            removingImages = option
+        }
+    }
+
     private var hasAnyWorkspace: Bool {
         !app.workspaces.isEmpty || !archived.isEmpty
+            || !app.ask.workspaceConversations.isEmpty || !archivedConversations.isEmpty
+    }
+
+    private var homeConversations: [Session] {
+        guard filter.projects.isEmpty, filter.scope != .transcripts else { return [] }
+        let candidates = app.ask.workspaceConversations + archivedConversations
+        let query = filter.query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return candidates.filter { session in
+            (filter.scope != .archived || session.archivedAt != nil)
+                && (query.isEmpty || app.ask.title(for: session).localizedCaseInsensitiveContains(query))
+        }
+    }
+
+    private var displayCounts: HomeScopeCounts {
+        var counts = listing.counts
+        guard filter.projects.isEmpty else { return counts }
+        let query = filter.query.trimmingCharacters(in: .whitespacesAndNewlines)
+        for conversation in app.ask.workspaceConversations + archivedConversations
+        where query.isEmpty || app.ask.title(for: conversation).localizedCaseInsensitiveContains(query) {
+            if !query.isEmpty { counts.workspaces += 1 }
+            if conversation.archivedAt == nil {
+                counts.live += 1
+            } else {
+                counts.archived += 1
+            }
+        }
+        return counts
     }
 
     // MARK: - Empty
@@ -416,9 +550,9 @@ struct HomeView: View {
     @ViewBuilder
     private var emptyState: (some View)? {
         if let state = HomeEmptyState.resolve(
-            hasProjects: !app.repos.isEmpty,
+            hasProjects: !app.repos.isEmpty || hasAnyWorkspace,
             hasAnyWorkspace: hasAnyWorkspace,
-            isListEmpty: listing.isEmpty,
+            isListEmpty: listing.transcripts.isEmpty && mixedGroups.isEmpty,
             query: filter.query,
             scope: filter.scope,
             hasProjectFilter: !filter.projects.isEmpty,
@@ -476,6 +610,9 @@ struct HomeView: View {
     /// - Parameter rescoped: whether the list is being rebuilt because a filter moved, in which
     ///   case nothing in it counts as having arrived.
     private func rebuild(rescoped: Bool = false) {
+        // Out of sight, nothing is drawn from this, and the pass walks every workspace on the
+        // machine. `arrive` rebuilds once when Home comes back.
+        guard isPresented else { return }
         let stamp = Date()
         now = stamp
         listing = HomeList.build(
@@ -488,6 +625,12 @@ struct HomeView: View {
                 running: app.runningWorkspaceIDs, waiting: app.waitingWorkspaceIDs
             ),
             footprints: footprints,
+            now: stamp
+        )
+        mixedGroups = HomeMixedList.build(
+            listing: listing,
+            conversations: homeConversations,
+            filter: filter,
             now: stamp
         )
         // Every row in the list, flattened out of its date heading. Which heading a row is filed
@@ -526,6 +669,7 @@ struct HomeView: View {
         guard measuredRevision != revision else { return }
         footprints = await app.archiveCleanup()
         databaseSize = await app.databaseSize()
+        imageOptions = await app.archivedImageCleanupOptions()
         measuredRevision = revision
         rebuild()
     }
@@ -609,6 +753,15 @@ struct HomeView: View {
         await app.compactDatabase()
         databaseSize = await app.databaseSize()
         isCompacting = false
+    }
+
+    /// The compaction at the end of this is what makes the file smaller. `removeArchivedImages`
+    /// bumps the archived revision, which measures everything again.
+    private func removeImages(_ option: ArchivedImageCleanup.Option) async {
+        isRemovingImages = true
+        await app.removeArchivedImages(option)
+        databaseSize = await app.databaseSize()
+        isRemovingImages = false
     }
 
     /// An archived row opens too, into the reader rather than into the centre column.

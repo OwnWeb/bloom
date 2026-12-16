@@ -24,11 +24,12 @@ final class LoginTerminalSession {
         executable: String,
         arguments: [String],
         directory: String,
+        environment: [String: String]? = nil,
         onExit: @escaping @MainActor (TerminalExit) -> Void
     ) {
         guard let path = Shell.which(executable) else { return nil }
 
-        let variables = Shell.terminalEnvironment(inheriting: Shell.environment())
+        let variables = Shell.terminalEnvironment(inheriting: environment ?? Shell.environment())
 
         label = ([executable] + arguments).joined(separator: " ")
         launch = TerminalLaunch(
@@ -43,10 +44,13 @@ final class LoginTerminalSession {
         )
 
         terminal = BloomTerminalView(frame: .zero)
-        // Keep the output visible after exit so the sheet can offer retry or completion.
+        // Keep the output visible after exit so the sheet can offer retry or completion. Released
+        // once the command ends or stops: it captures the sheet whose state holds this session,
+        // a cycle that kept every sign-in and its terminal alive.
         terminal.onExit = { [weak self] exit in
             guard let self, self.isRunning else { return }
             self.isRunning = false
+            self.terminal.onExit = nil
             onExit(exit)
         }
     }
@@ -65,6 +69,7 @@ final class LoginTerminalSession {
     func stop() {
         guard isRunning else { return }
         isRunning = false
+        terminal.onExit = nil
         terminal.shutdown()
     }
 }

@@ -6,8 +6,8 @@ import Foundation
 struct TranscriptAnchorTests {
     // MARK: - The row the reader was on
 
-    /// The bug this whole mechanism exists for: `TranscriptWindow.grownUp` puts four hundred rows
-    /// in above the viewport, and a reader put back to the same POINT is thrown backwards through
+    /// The bug this whole mechanism exists for: rows put in above the viewport, and a reader put
+    /// back to the same POINT is thrown backwards through
     /// the conversation by exactly what was added. Put back on the same ROW they do not move at
     /// all, however much went in above.
     @Test("rows put in above the reader do not move the reader")
@@ -158,62 +158,5 @@ struct TranscriptAnchorTests {
     @Test("content that fits is at its end wherever the offset says")
     func shortContentIsAtItsEnd() {
         #expect(TranscriptAnchor.isAtEnd(offset: 0, contentHeight: 300, viewportHeight: 800))
-    }
-
-    // MARK: - Where the reader goes when something moves under them
-
-    /// The slip this function exists to stop coming back. `TranscriptTable` wrote the rule out
-    /// three times and the resize path left `wasAtEnd` off, so a reader sitting at the live end
-    /// without having asked for it was thrown back to their top row by a divider drag.
-    @Test("a reader at the end who never asked for it is still kept there")
-    func atTheEndWithoutAsking() {
-        #expect(
-            TranscriptAnchor.place(
-                holdsEnd: false, wasAtEnd: true, followerDriving: false, hasAnchor: true
-            ) == .end
-        )
-    }
-
-    @Test("a reader who scrolled away keeps their own row")
-    func scrolledAwayKeepsTheRow() {
-        #expect(
-            TranscriptAnchor.place(
-                holdsEnd: false, wasAtEnd: false, followerDriving: false, hasAnchor: true
-            ) == .anchor
-        )
-    }
-
-    @Test("asking for the end out loud survives everything")
-    func holdingTheEndWins() {
-        for driving in [false, true] {
-            for wasAtEnd in [false, true] {
-                #expect(
-                    TranscriptAnchor.place(
-                        holdsEnd: true, wasAtEnd: wasAtEnd,
-                        followerDriving: driving, hasAnchor: true
-                    ) == .end
-                )
-            }
-        }
-    }
-
-    /// Two things pinning one clip view is the instant pin winning with the travel invisible
-    /// underneath it, so the follower keeps the view for as long as it is driving.
-    @Test("the follower driving takes the end away from a reader who only happened to be at it")
-    func followerOutranksHavingBeenAtTheEnd() {
-        #expect(
-            TranscriptAnchor.place(
-                holdsEnd: false, wasAtEnd: true, followerDriving: true, hasAnchor: true
-            ) == .anchor
-        )
-    }
-
-    @Test("nothing to anchor to is nothing to do")
-    func noAnchorIsNoMove() {
-        #expect(
-            TranscriptAnchor.place(
-                holdsEnd: false, wasAtEnd: false, followerDriving: false, hasAnchor: false
-            ) == .stay
-        )
     }
 }

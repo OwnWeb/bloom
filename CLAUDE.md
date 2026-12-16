@@ -9,9 +9,10 @@ worktree on disk, which is why so much of what follows is about not destroying o
 
 Longer documents, pointed at rather than repeated here: `README.md` for what the app is,
 `RELEASING.md` for signing, notarising and the appcast, `docs/CODEX.md` for the Codex app-server
-protocol as measured, `docs/GROK.md` for Grok's ACP over stdio, `docs/PROTOCOL.md` for Claude Code's stream-json,
+protocol as measured, `docs/GROK.md` for Grok's ACP over stdio, `docs/GITLAB.md` for GitLab through `glab`, `docs/PROTOCOL.md` for Claude Code's stream-json,
 `docs/AGENTS-INTEGRATION.md` for how agent CLIs are detected, `docs/BRIDGE.md` for the MCP
-bridge an agent calls back in through and which callers may call what, `docs/PLAN.md` for what was
+bridge an agent calls back in through and which callers may call what, `docs/ROUTER.md` for the
+automatic router that has a light model pick a new workspace's model and effort, `docs/PLAN.md` for what was
 built and in what order, `docs/start-from.html` for the design note the create sheet's source picker
 was drawn from, which is a page to open in a browser rather than to read here.
 
@@ -30,6 +31,10 @@ line as the core.
 
 `Sources/bloom-sleep-helper` is a separate privileged helper for Keep Awake. It does not
 import a UI framework. `BloomCoreTests` exercises the core module.
+
+`Sources/bloom-mail-server` supervises the bundled test inbox. Its stdin pipe is held by Bloom;
+EOF stops the server after a clean quit or crash. `Tools/mailpit-binary.sh` verifies the pinned
+release archive before `Tools/build.sh` puts the binary and licence into the signed app bundle.
 
 `make lint` holds that line for both, and it looks for the framework rather than for a literal,
 because `import Cocoa` re-exports the whole of AppKit and `import class AppKit.NSView` names
@@ -236,8 +241,11 @@ in `Tools/house-rules.sh` is back to the three helper types it was meant to hold
     Agent/          running one, its events, its quotas, its turns; Codex/ is its own protocol
     Bridge/         the unix socket, the MCP tools an agent calls back in with
     Git/            git itself, and everything read out of a diff
-    GitHub/         gh, pull requests, checks
+    Forge/          shared request, check and merge policy, forge routing
+    GitHub/         gh commands, GitHub payloads and authentication
+    GitLab/         glab commands, GitLab payloads and authentication
     Workspace/      creating, starting, archiving, restoring, and a project's own settings
+    Mail/           Mailpit: its API, the app-wide mailbox, and connection state
     Transcript/     what a turn is made of: rows, tools, subagents, attachments, prompts
     Persistence/    Store, SQLite, the settings file, the old app's leftovers
     Model/          the row types, the typed ids, and the lifecycle rules over them
@@ -263,11 +271,16 @@ directory per region of the window (`Sidebar`, `Center`, `Inspector`, `Home`, `T
 two that outgrew a single directory are split by what they are for rather than by what they are:
 `Center/Composer`, `Center/Panes`, `Center/Attachments`, `Center/Browser`; `Chrome/Window`,
 `Chrome/Settings`, `Chrome/MenuBar`, `Chrome/App`, `Chrome/Feedback`, `Chrome/Notices`.
+`Incoming mails` is an app-wide destination opened from the sidebar footer. Its list and reader
+share one connection to Mailpit, so they live together rather than under workspace panes. By
+default Bloom starts the bundled server on loopback when the feature is enabled. Dev uses separate
+ports and application data. The SMTP port can be changed in Settings; the API port stays internal.
 
 Four directories sit beside `Views/` and are not panes, because none of them is drawn in one
 place. `Design/` is the theme and the snapshot galleries, `State/` is `AppModel` with its
-extensions and the two models under it, `Intents/` is App Intents, Shortcuts and the Services menu,
-and `System/` is the app target's half of talking to this Mac.
+extensions, the models under it and `Mailbox`, the app's one connection to Mailpit, `Intents/` is
+App Intents, Shortcuts and the Services menu, and `System/` is the app target's half of talking to
+this Mac.
 
 A directory with one file in it is not a subject. Leave it at the folder's root and give it one
 when a second arrives. `Tools/house-rules.sh` names about twenty of these paths in its allow-lists,
@@ -324,16 +337,17 @@ have to, and names the file and line.
 The owner is sitting at this Mac, working, while you run. Anything that takes focus, moves the
 pointer, opens or closes a window, launches or quits an application, or puts a window in front of
 what he is reading is an interruption to a person, not a step in a task. **Ask before doing any of
-it.**
+it, except for restarting Bloom Dev as described below.**
 
 Needs permission every time: launching an app in a way that activates it (`open -g` does not, and
 is the one to reach for), `NSApp.activate` or anything that makes a process frontmost, quitting or
-signalling any application, sending a keystroke or a click or any synthetic event, capturing or
-recording the **display**, changing a system setting including the appearance, and opening a
-browser or an editor.
+signalling an application other than Bloom Dev, sending a keystroke or a click or any synthetic
+event, capturing or recording the **display**, changing a system setting including the appearance,
+and opening a browser or an editor.
 
 Needs no permission: offscreen rendering, anything headless, and capturing **your own** window by
-its window id after opening it with `open -g`.
+its window id after opening it with `open -g`. Agents may quit and relaunch Bloom Dev as needed for
+development. Relaunch it with `open -g` so it does not take focus.
 
 If a piece of work cannot be verified without one of these, say so and stop. An honest "I could
 not photograph this" is a better outcome than an interruption, and it is what several agents have
@@ -356,7 +370,7 @@ existing dev data, and restart only the dev copy. Fast mode cannot be combined w
 
 For agent verification without installation or launch, use
 `./Tools/dev-build.sh --fast --no-install`. To install without restarting, use
-`./Tools/dev-build.sh --fast --no-launch`. Restarting the dev app still needs authorisation.
+`./Tools/dev-build.sh --fast --no-launch`.
 See `.claude/skills/bloom-dev-build/SKILL.md` for the full workflow.
 
 **Bloom Dev has its own identity:** bundle id `be.spatie.bloom.dev`, and with it its own

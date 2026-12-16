@@ -32,9 +32,9 @@ public enum MenuBarCatalogue {
 
         // MARK: File
 
-        MenuBarItem(.newWorkspace, in: .file, "New Workspace…", key: .command("n"), availability: .needsProject),
+        MenuBarItem(.newWorkspace, in: .file, "New Workspace…", key: .command("n"), availability: .always),
         MenuBarItem(.newWorkspaceFromPullRequest, in: .file, "New Workspace from Pull Request…", availability: .needsProject),
-        MenuBarItem(.newAskConversation, in: .file, "New Ask Bloom Conversation", availability: .always),
+        MenuBarItem(.newConversation, in: .file, "New Conversation…", key: .command("j"), availability: .always),
         MenuBarItem(.projectSettings, in: .file, "Project Settings…", key: .init("comma", .command, .shift), availability: .needsProject),
         MenuBarItem(.searchFiles, in: .file, "Search Files…", key: .command("p"), availability: .needsWorkspace),
         MenuBarItem(.newSession, in: .file, "New Session", key: .command("t"), availability: .needsConversationArea),
@@ -54,6 +54,7 @@ public enum MenuBarCatalogue {
         // you had said anything. Which verb a target needs is worked out from the target now. See
         // `ProjectTargetVerdict`, and `StartProjectView` for the window it draws.
         MenuBarItem(.startProject, in: .file, "Start a Project…", key: .init("n", .command, .option)),
+        MenuBarItem(.openWebClient, in: .file, "Open Bloom in Browser", availability: .sometimes),
         MenuBarItem(.save, in: .file, "Save", key: .command("s"), availability: .sometimes),
 
         // MARK: Edit
@@ -97,6 +98,10 @@ public enum MenuBarCatalogue {
         MenuBarItem(.previousTab, in: .view, "Previous Tab", key: .init("[", .command, .shift), availability: .needsSeveralTabs),
         MenuBarItem(.nextTab, in: .view, "Next Tab", key: .init("]", .command, .shift), availability: .needsSeveralTabs),
         MenuBarItem(.goToTab, in: .view, "Go to Tab", availability: .needsTab),
+        // No key here: Control+Tab is a local monitor, because a terminal and a text view would
+        // each take it before a menu equivalent. See `TabCycleShortcut`.
+        MenuBarItem(.navigateBack, in: .view, "Back", availability: .sometimes),
+        MenuBarItem(.navigateForward, in: .view, "Forward", availability: .sometimes),
         MenuBarItem(.fileBack, in: .view, "Go Back in Files", key: .init("[", .command), availability: .needsReview),
         MenuBarItem(.fileForward, in: .view, "Go Forward in Files", key: .init("]", .command), availability: .needsReview),
         MenuBarItem(.nextChangedFile, in: .view, "Next Changed File", key: .init("j", .command, .option), availability: .needsReview),
@@ -107,10 +112,6 @@ public enum MenuBarCatalogue {
         MenuBarItem(.previousWorkspace, in: .view, "Previous Workspace", key: .init(.upArrow, .command, .option), availability: .needsAnyWorkspace),
         MenuBarItem(.nextUnread, in: .view, "Next Unread", key: .init("u", .command, .shift), availability: .sometimes),
         MenuBarItem(.goToHome, in: .view, "Go to Home", key: .init("h", .command, .shift), availability: .sometimes),
-        // Command-J opens and closes the Ask Bloom panel. It had no key while Ask was a place in the
-        // sidebar, because a destination is a click away; a panel in front of the window is the
-        // kind of thing a key is for, and J was free. See `AskPanelModel`.
-        MenuBarItem(.goToAsk, in: .view, "Ask Bloom", key: .command("j"), availability: .sometimes),
         MenuBarItem(.zoomIn, in: .view, "Zoom In", key: .command("+"), availability: .sometimes),
         MenuBarItem(.zoomOut, in: .view, "Zoom Out", key: .command("-"), availability: .sometimes),
         MenuBarItem(.actualSize, in: .view, "Actual Size", key: .command("0"), availability: .sometimes),
@@ -122,6 +123,13 @@ public enum MenuBarCatalogue {
         // a key: each is done once in a workspace's life, and a key spent here is a key not
         // available to something done every few minutes.
         MenuBarItem(.pin, in: .workspace, "Pin", alternateTitle: "Unpin", availability: .needsWorkspaceSubject),
+        // Unlike those three, done every time a review is asked for. O for On hold, because
+        // Shift-Command-H is Go to Home.
+        MenuBarItem(
+            .onHold, in: .workspace, OnHoldMarkAction.putOnHold.title,
+            alternateTitle: OnHoldMarkAction.takeOffHold.title,
+            key: .init("o", .command, .shift), availability: .needsWorkspaceSubject
+        ),
         // The two labels are `UnreadMarkAction`'s rather than a second copy of them, because a
         // workspace row's menu draws the same item off that rule and the two must not word one
         // workspace differently.
@@ -180,7 +188,7 @@ public enum MenuBarAction: String, CaseIterable, Sendable {
 
     case newWorkspace
     case newWorkspaceFromPullRequest
-    case newAskConversation
+    case newConversation
     case projectSettings
     case newSession
     case newTerminalTab
@@ -191,6 +199,7 @@ public enum MenuBarAction: String, CaseIterable, Sendable {
     case renameTab
     case closeTab
     case startProject
+    case openWebClient
     case save
 
     case addSelectionToChat
@@ -210,6 +219,8 @@ public enum MenuBarAction: String, CaseIterable, Sendable {
     case previousTab
     case nextTab
     case goToTab
+    case navigateBack
+    case navigateForward
     case fileBack
     case fileForward
     case nextChangedFile
@@ -220,13 +231,13 @@ public enum MenuBarAction: String, CaseIterable, Sendable {
     case previousWorkspace
     case nextUnread
     case goToHome
-    case goToAsk
     case zoomIn
     case zoomOut
     case actualSize
 
     case renameWorkspace
     case pin
+    case onHold
     case unreadMark
     case colour
     case archive
@@ -303,7 +314,7 @@ public enum MenuBarAvailability: String, Equatable, Sendable {
     case needsProject
     /// A workspace is selected in the sidebar.
     case needsWorkspace
-    /// A workspace or Ask Bloom is selected.
+    /// A workspace or project-free conversation is selected.
     case needsConversationArea
     /// Any workspace exists at all, selected or not.
     case needsAnyWorkspace

@@ -46,13 +46,15 @@ extension AppModel {
         controls: ComposerControls? = nil,
         staged: StagedAttachments? = nil,
         checkout: WorkspaceCheckout? = nil,
-        runSetupScript: Bool = true
+        runSetupScript: Bool = true,
+        kind: WorkspaceKind = .worktree,
+        routesModel: Bool = false
     ) async -> Workspace? {
         do {
             return try await startWorkspace(
                 in: repo, prompt: prompt, baseBranch: baseBranch, opensWith: opensWith,
                 branch: branch, controls: controls, staged: staged, checkout: checkout,
-                runSetupScript: runSetupScript
+                runSetupScript: runSetupScript, kind: kind, routesModel: routesModel
             )
         } catch {
             // Diagnosed rather than reported. `error.readableMessage` on a `ShellError` is the git
@@ -99,9 +101,18 @@ extension AppModel {
         /// A thread on the chosen backend for the new chat to pick up. Only `carryOn` passes one.
         /// See `WorkspaceStartRequest.resuming`.
         resuming: String? = nil,
-        runSetupScript: Bool = true
+        runSetupScript: Bool = true,
+        /// A worktree, or the project's own checkout. The second arrives named and is never set
+        /// up or renamed: see `WorkspaceKind`.
+        kind: WorkspaceKind = .worktree,
+        /// Whether the automatic router chooses the first chat's model. Only the create window passes
+        /// true, since nothing else has a window to show the router's card in. See `OpeningRoute`.
+        routesModel: Bool = false
     ) async throws -> Workspace {
         guard let manager else { throw AppNotReady.stillStartingUp }
+        // Settled first, so every naming decision below sees a supplied name and stands aside:
+        // no sea, no placeholder, and with no placeholder no automatic rename of `main`.
+        let name = name ?? kind.suppliedName
         isCreatingWorkspace = true
         defer { isCreatingWorkspace = false }
 
@@ -138,13 +149,38 @@ extension AppModel {
             effectiveControls.agentKind = agentKind
         }
 
+        // Asked before the worktree is cut, so the analyser reads while git and the setup script run.
+        // Short circuited, so a workspace created with the router off decodes no table.
+        let router = routesModel ? openingRouter(for: effectiveControls.agentKind) : nil
+        let route: OpeningRoute?
+        if let router, ModelRouting.shouldRoute(
+            isEnabled: routesModel,
+            hasAnalyser: true,
+            mode: opensWith,
+            backend: effectiveControls.agentKind,
+            prompt: spoken,
+            isResuming: resuming != nil
+        ) {
+            route = OpeningRoute(
+                task: spoken,
+                project: repo.name,
+                controls: effectiveControls,
+                analyser: router.analyser,
+                executable: AgentAvailability.shared.executable(for: router.analyser.kind),
+                table: router.table,
+                models: ComposerModelCatalog.shared.models[effectiveControls.agentKind] ?? []
+            )
+        } else {
+            route = nil
+        }
+
         // Whether to ask a model for a name at all. Read here rather than inside the closure
         // below, because it is two facts about this machine that only the main actor holds: the
         // preference, and whether the CLI is installed.
         // Never for a checkout. A pull request arrives with a title and a number, and a review
         // workspace that renamed itself after the task typed into the sheet would hide which pull
         // request it is.
-        let wantsAName = checkout == nil
+        let wantsAName = checkout == nil && kind == .worktree
             && shouldNameAutomatically(name: nil, prompt: spoken, opensWith: opensWith)
 
         // The sea this workspace wears while the model thinks of a real name. Claimed here,
@@ -254,7 +290,8 @@ extension AppModel {
             // The app runs setup itself, through `WorkspaceModel`, so the output streams into the
             // transcript, a failure raises the one sentence every route says about a failed setup,
             // and an archive can cancel it. See `adopt`.
-            setupPolicy: runSetupScript ? .deferred : .skip
+            setupPolicy: runSetupScript && kind.allowsSetup ? .deferred : .skip,
+            kind: kind
         )
 
         // Nil declines, and the workspace keeps the title git would have given it. The closure is
@@ -267,6 +304,8 @@ extension AppModel {
             // The only way out with the row still up. Everything past this line has a stored
             // workspace behind it, and `reload` retires the pending row against that.
             forgetPending(id)
+            // And the only way out with the router still asking about a chat that will not exist.
+            route?.cancel()
             throw error
         }
 
@@ -308,7 +347,7 @@ extension AppModel {
 
         // The persisted setup state carries the creation choice. The opening prompt still goes
         // through the same queue when setup is skipped, including in a chat workspace.
-        await model(for: started.workspace).startSetupThenSend(prompt: opening, repo: repo)
+        await model(for: started.workspace).startSetupThenSend(prompt: opening, repo: repo, route: route)
         return started.workspace
     }
 
@@ -318,13 +357,24 @@ extension AppModel {
     /// window agrees with one created from the sheet rather than falling back to the built-in.
     /// Repository settings first, then the Settings screen, then a machine-wide file. See
     /// `ComposerDefaults.resolve`.
-    func resolvedControls(for repo: Repo?) async throws -> ComposerControls {
+    ///
+    /// - Parameter sibling: the chat a new one opens beside, whose model wins over the last one
+    ///   picked anywhere in the app. Nil for a new workspace, which has no chat to follow.
+    func resolvedControls(for repo: Repo?, beside sibling: Session? = nil) async throws -> ComposerControls {
         guard let store else { return ComposerControls() }
 
-        let appDefaults = await AppDefaults.loadForNewSessions(from: store)
-        let repoSettings = await Task.detached(priority: .userInitiated) {
+        let appDefaults = await AppDefaults.loadForNewSessions(
+            from: store, models: ComposerModelCatalog.shared.models,
+            workspace: sibling.flatMap(LastModelChoice.init)
+        )
+        let loadedSettings = await Task.detached(priority: .userInitiated) {
             repo.map { SettingsLoader.load(repo: $0.path) } ?? RepoSettings()
         }.value
+        let repoSettings = if let repo {
+            try await store.applyingProjectAgentDefaults(to: loadedSettings, for: repo.id)
+        } else {
+            loadedSettings
+        }
         // The Codex list as this window last fetched it, which may well be empty here: nothing
         // waits for a fetch to start a workspace. Empty costs only the effort fallback, because
         // the backend the Models screen recorded is read without any list at all. See
@@ -557,7 +607,7 @@ extension AppModel {
         )
     }
 
-    /// The four settings the archived chat was being had under, plus the three that have no column.
+    /// The four settings the archived chat was being had under, plus the ones that have no column.
     ///
     /// Read off the plan and the archived session rather than resolved from the project, because
     /// this chat is not new. It is the same conversation, and the only reason it is being handed
@@ -578,12 +628,14 @@ extension AppModel {
         let codexFastMode = CodexSpeed.override(stored: try? await store.setting(
             CodexSpeed.key(sessionID: session.id)
         ))
+        let advisor = ChatAdvisor(stored: try? await store.setting(ChatAdvisor.key(sessionID: session.id)))
         return ComposerControls(
             session: session,
             isFastMode: isFastMode,
             outputStyle: outputStyle,
             codexContextWindow: contextWindow,
-            codexFastMode: codexFastMode
+            codexFastMode: codexFastMode,
+            advisor: advisor
         )
     }
 
@@ -643,7 +695,7 @@ extension AppModel {
         pullRequest: PullRequest,
         in model: WorkspaceModel
     ) async {
-        let template = PromptOverrides().template(for: .continueAfterMerge)
+        let template = PromptOverrides().template(for: .continueAfterMerge, forge: pullRequest.forge)
         let render = continuation.render(template: template, pullRequest: pullRequest.number)
 
         guard let session = await continuationSession(in: model) else { return }

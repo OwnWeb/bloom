@@ -9,6 +9,7 @@ import BloomCore
 /// the centre pane to be rebuilt from scratch because an alert was dismissed.
 struct DetailColumn: View {
     @Environment(AppModel.self) private var app
+    @State private var home = HomePresence()
 
     var body: some View {
         if !app.isLoaded {
@@ -18,8 +19,36 @@ struct DetailColumn: View {
         } else {
             ZStack {
                 retainedWorkspaces
+                retainedHome
                 otherSelection
             }
+            .onChange(of: app.selection, initial: true) { _, selection in
+                home.select(selection)
+            }
+        }
+    }
+
+    /// Home, kept behind the other panes once it has been visited, because removing its `List`
+    /// while the window is in live resize aborts the app. See `HomePresence`, which carries the
+    /// crash and the measurement, and `HomeView.isPresented` for what Home stops doing while it
+    /// is out of sight.
+    @ViewBuilder
+    private var retainedHome: some View {
+        if home.isMounted(for: app.selection) {
+            let isPresented = HomePresence.isPresented(app.selection)
+            HomeView(isPresented: isPresented)
+                .modifier(HeldWidth(isActive: isPresented))
+                // Out of sight, the list is folded to no height rather than held at its size: a
+                // table with no visible rows has nothing for a resize to lay out. Measured with
+                // `ResizeProbe --resize-visit-home` against a run that never visits Home, three
+                // runs each, alternated: held at full size a window resize step cost 9 to 18 per
+                // cent more main thread time, folded 3 to 9 per cent.
+                .frame(maxHeight: isPresented ? .infinity : 0, alignment: .top)
+                .clipped()
+                .allowsHitTesting(isPresented)
+                .accessibilityHidden(!isPresented)
+                .opacity(isPresented ? 1 : 0)
+                .zIndex(isPresented ? 1 : 0)
         }
     }
 
@@ -40,8 +69,12 @@ struct DetailColumn: View {
                 let _ = isActive ? SwitchTrace.mark("column.body", workspace: id) : ()
                 CenterColumnView(model: model)
                     .environment(\.workspaceColumnActivity, activity)
+                    .modifier(HeldWidth(isActive: isActive))
                     .allowsHitTesting(isActive)
                     .accessibilityHidden(!isActive)
+                    // Mail replaced the centre column, but a short Mail view let these retained
+                    // tabs and the composer show through above and below it.
+                    .opacity(app.selection == .mail ? 0 : 1)
                     .zIndex(isActive ? 1 : 0)
                     .overlay {
                         if isActive, app.isArchiving(id) { ArchiveInteractionShield() }
@@ -56,10 +89,16 @@ struct DetailColumn: View {
     @ViewBuilder
     private var otherSelection: some View {
         switch app.selection {
-        case .home:
-            HomeView()
-        case .workspace:
+        case .home, .workspace:
+            // Both are drawn above, kept rather than rebuilt: `retainedHome` and
+            // `retainedWorkspaces`.
             EmptyView()
+        case .mail:
+            MailView()
+        case .conversation(let id):
+            ConversationColumnView(sessionID: id)
+        case .archivedConversation(let id):
+            ArchivedConversationView(sessionID: id)
         case .crew(let workspaceID, let sessionID):
             crew(sessionID, in: workspaceID)
         case .subagent(let workspaceID, let subagentID):
@@ -209,5 +248,24 @@ private struct CrewChatColumn: View {
             if !model.hasReadSessions { await model.reloadSessions() }
             model.prepareTranscript(for: sessionID)
         }
+    }
+}
+
+/// A retained column keeps the width it was last shown at. The inspector is per conversation, so a
+/// switch can change the centre's width, and the column behind reflowed its transcript each time,
+/// then again on return, moving the reader's place by up to 57 points a round trip.
+private struct HeldWidth: ViewModifier {
+    let isActive: Bool
+    @State private var shownWidth: CGFloat?
+
+    func body(content: Content) -> some View {
+        content
+            .frame(width: isActive ? nil : shownWidth)
+            // Zero, or a held column wider than the pane widens the stack, and the visible column
+            // is laid out at that width, centred, its tabs cut at both ends.
+            .frame(minWidth: isActive ? nil : 0, maxWidth: .infinity, alignment: .leading)
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+                if isActive { shownWidth = width }
+            }
     }
 }

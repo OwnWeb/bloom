@@ -126,6 +126,16 @@ struct ReviewPaneView: View {
                 navigationRevision: tab.reviewNavigationRevision
             )
                 .id(model.workspace.id)
+        } else if isPresent, !model.diffScope.isHistorical,
+                  DocumentPreview.kind(path: tab.path) == .svg {
+            model.filePane(path: tab.path)
+                .id(tab.path)
+        } else if isPresent, !model.diffScope.isHistorical, FileMediaView.isImage(path: tab.path) {
+            FileMediaView(
+                worktree: Self.isAbsolute(tab.path) ? "/" : model.workspace.path,
+                path: Self.isAbsolute(tab.path) ? String(tab.path.dropFirst()) : tab.path
+            )
+            .id(tab.path)
         } else if let changed {
             // A path can exist in several workspaces. Include the workspace so switching
             // checkouts cannot reuse another workspace's diff, selection or expanded context.
@@ -134,7 +144,7 @@ struct ReviewPaneView: View {
         } else if model.diffScope.isHistorical {
             EmptyStateView(glyph: "doc.text", title: "No file selected",
                            message: model.changedFiles.isEmpty
-                            ? model.diffScope.emptyMessage(base: model.workspace.baseBranch)
+                            ? model.diffScope.emptyMessage(base: model.workspace.baseBranch, kind: model.workspace.kind)
                             : "Pick a changed file in the inspector to read it here.")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if tab.path.isEmpty {
@@ -191,7 +201,7 @@ struct ReviewPaneView: View {
             if tab.showsAllFiles {
                 AllFilesReviewControls(model: model)
             } else {
-                Text(model.diffScope.badge)
+                Text(model.diffScope.badge(for: model.workspace.kind))
                     .font(Typo.caption)
                     .foregroundStyle(Palette.textSecondary)
                     .lineLimit(1)

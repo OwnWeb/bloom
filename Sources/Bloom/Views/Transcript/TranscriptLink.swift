@@ -9,6 +9,14 @@ import BloomCore
 /// share it so that one line of text reads the same way whoever wrote it, and so that the rule
 /// about what may be opened is written down once.
 enum TranscriptLink {
+    static var allowedSchemes: Set<String> {
+        TranscriptLinkPreferences.schemes(in: UserDefaults.standard.string(forKey: TranscriptLinkPreferences.key) ?? "")
+    }
+
+    static func opens(_ url: URL) -> Bool {
+        LinkPolicy.opens(url, allowedSchemes: allowedSchemes)
+    }
+
     // MARK: Drawing
 
     /// Plain text with every address in it underlined, tinted and pressable.
@@ -23,7 +31,7 @@ enum TranscriptLink {
     /// whatever `foregroundStyle` the caller set, which inside the bubble is white and outside it
     /// is the page's ink.
     static func attributed(_ text: String, tint: Color) -> AttributedString {
-        attributed(text, links: LinkScan.links(in: text), tint: tint)
+        attributed(text, links: LinkScan.links(in: text, allowedSchemes: allowedSchemes), tint: tint)
     }
 
     /// The same, for a caller that has already scanned the text and wants the addresses as well.
@@ -33,7 +41,7 @@ enum TranscriptLink {
         var cursor = text.startIndex
 
         for found in links {
-            guard let url = URL(string: found.url), LinkPolicy.opens(url) else { continue }
+            guard let url = URL(string: found.url), TranscriptLink.opens(url) else { continue }
             if cursor < found.range.lowerBound {
                 output += AttributedString(String(text[cursor..<found.range.lowerBound]))
             }
@@ -180,8 +188,8 @@ enum TranscriptLink {
         let run = NSMutableAttributedString(
             string: text, attributes: [.font: font, .foregroundColor: color]
         )
-        for found in LinkScan.links(in: text) {
-            guard let url = URL(string: found.url), LinkPolicy.opens(url) else { continue }
+        for found in LinkScan.links(in: text, allowedSchemes: allowedSchemes) {
+            guard let url = URL(string: found.url), TranscriptLink.opens(url) else { continue }
             run.addAttribute(.link, value: url, range: NSRange(found.range, in: text))
         }
         for (range, url) in SourceReference.links(in: text)
@@ -272,17 +280,23 @@ enum TranscriptLink {
     /// a right click in a pane does not move the focus to it and splitting the other half of a
     /// tab would be the one thing the reader did not ask for.
     @MainActor
-    static func actions(for model: WorkspaceModel?, pane: String? = nil) -> TranscriptLinkActions {
+    static func actions(
+        for model: WorkspaceModel?, pane: String? = nil, session: SessionID? = nil
+    ) -> TranscriptLinkActions {
         TranscriptLinkActions(
-            identity: .workspace(model?.workspace.id, pane: pane),
+            identity: .workspace(model?.workspace.id, pane: pane, session: session),
             open: { url, target in
                 if let location = SourceReference.location(url), let model {
                     FileReview.open(location: location, in: model)
                     return
                 }
+                if follow(url, in: model?.app) { return }
+                guard TranscriptLink.opens(url) else { return }
                 switch target {
+                case .bloom:
+                    // Only a workspace link offers it, and that was followed above.
+                    break
                 case .externalBrowser:
-                    guard LinkPolicy.opens(url) else { return }
                     NSWorkspace.shared.open(url)
                 case .browserTab:
                     guard let model else { return }
@@ -304,8 +318,53 @@ enum TranscriptLink {
                 guard let location = SourceReference.location(url), let model else { return nil }
                 let target = FileChipTarget.resolve(location.path, in: model.workspace.path)
                 return PromptAttachment.sent(path: target.path).url(in: target.worktree)
-            }
+            },
+            attachEditedCode: model.flatMap { model in
+                session.map { session in
+                    { @MainActor @Sendable code, filename in
+                        await attachEdited(code, named: filename, to: model, session: session)
+                    }
+                }
+            },
+            runInTerminal: model.flatMap { model in
+                session.map { session in
+                    { @MainActor @Sendable code in
+                        await model.runInTerminal(code, sessionID: session, pane: pane)
+                    }
+                }
+            },
+            rewind: rewindAction(model: model, session: session)
         )
+    }
+
+    /// Offered only on a Claude chat, the one backend `ClaudeRewind` speaks for.
+    @MainActor
+    private static func rewindAction(
+        model: WorkspaceModel?, session: SessionID?
+    ) -> (@MainActor @Sendable (Int, Bool) -> Void)? {
+        guard let model, let session,
+              let chat = model.sessions.first(where: { $0.id == session }),
+              chat.agentKind == .claudeCode else { return nil }
+        return { @MainActor @Sendable seq, files in
+            Task { await model.transcript(for: chat).rewind(toBefore: seq, scope: files ? .conversationAndFiles : .conversation) }
+        }
+    }
+
+    /// Through `ComposerHandoff`, the door a CI log and a browser screenshot already use, so the
+    /// edited fence is a chip like any pasted file. Answers whether it arrived, because the fence
+    /// keeps the reader's draft until it has.
+    @MainActor
+    private static func attachEdited(
+        _ code: String, named filename: String, to model: WorkspaceModel, session: SessionID
+    ) async -> Bool {
+        let outcome = await ComposerHandoff.attach(
+            [.text(code, named: filename)],
+            to: model, sessionID: session
+        )
+        if let failure = outcome.failure {
+            model.app.alert = BloomAlert(title: "The edited code was not attached", message: failure)
+        }
+        return !outcome.paths.isEmpty
     }
 
     // MARK: Opening
@@ -313,6 +372,32 @@ enum TranscriptLink {
     // Which addresses may be opened at all is `LinkPolicy.opens`, in the core where the rule is
     // tested: an agent's markdown can name any scheme it likes, and the gate on that is not a
     // drawing decision.
+
+    /// Shows the workspace or chat a `WorkspaceLink` names, in this window, and answers whether
+    /// `url` was one. Everything else is left to the caller's browser.
+    ///
+    /// In process rather than through `NSWorkspace`, although LaunchServices would hand our own
+    /// scheme straight back. It would hand it to whichever copy registered the scheme last, which
+    /// on a Mac with a second build of Bloom on it is not necessarily the one clicked in, and it
+    /// would go through `BloomDeepLink.open`, which also starts agents from prompt links.
+    /// `AppModel.open(workspaceID:chatID:)` is the sidebar's own door and does nothing but show.
+    @MainActor
+    static func follow(_ url: URL, in app: AppModel?) -> Bool {
+        guard let link = WorkspaceLink(url) else { return false }
+        guard let app else { return true }
+        Task { await app.open(workspaceID: link.workspaceID, chatID: link.chatID) }
+        return true
+    }
+
+    /// The one thing a click on an address does when nothing has asked for a destination: a
+    /// workspace link opens in Bloom, and anything `opens` allows goes to the default browser.
+    @MainActor
+    static func press(_ url: URL, in app: AppModel?) -> Bool {
+        if follow(url, in: app) { return true }
+        guard opens(url) else { return false }
+        NSWorkspace.shared.open(url)
+        return true
+    }
 
     // MARK: Copying
 
@@ -330,11 +415,7 @@ extension View {
     /// the selection away from it. Dragging across a link still selects the words, because a drag
     /// is not a click.
     func opensTranscriptLinks() -> some View {
-        environment(\.openURL, OpenURLAction { url in
-            guard LinkPolicy.opens(url) else { return .discarded }
-            NSWorkspace.shared.open(url)
-            return .handled
-        })
+        modifier(TranscriptLinkOpening())
     }
 
     /// A right click on prose that has addresses in it offers to copy them.
@@ -372,13 +453,37 @@ extension View {
         if addresses.isEmpty {
             self
         } else {
-            accessibilityActions {
-                ForEach(addresses.indices, id: \.self) { index in
-                    let address = addresses[index]
-                    Button(addresses.count == 1 ? "Open Link" : "Open \(LinkPolicy.shortened(address))") {
-                        guard let url = URL(string: address), LinkPolicy.opens(url) else { return }
-                        NSWorkspace.shared.open(url)
-                    }
+            modifier(TranscriptLinkAccessibilityActions(addresses: addresses))
+        }
+    }
+}
+
+/// `opensTranscriptLinks`, as a modifier because the window is read from the environment: a
+/// workspace link opens in it. Optional, because the appearance sample in settings and the
+/// capture galleries draw transcripts outside any window's model, and there a workspace link
+/// does nothing rather than reaching for an app that is not there.
+private struct TranscriptLinkOpening: ViewModifier {
+    @Environment(AppModel.self) private var app: AppModel?
+
+    func body(content: Content) -> some View {
+        content.environment(\.openURL, OpenURLAction { url in
+            TranscriptLink.press(url, in: app) ? .handled : .discarded
+        })
+    }
+}
+
+/// `transcriptLinkActions`, a modifier for the same reason as `TranscriptLinkOpening`.
+private struct TranscriptLinkAccessibilityActions: ViewModifier {
+    let addresses: [String]
+    @Environment(AppModel.self) private var app: AppModel?
+
+    func body(content: Content) -> some View {
+        content.accessibilityActions {
+            ForEach(addresses.indices, id: \.self) { index in
+                let address = addresses[index]
+                Button(addresses.count == 1 ? "Open Link" : "Open \(LinkPolicy.shortened(address))") {
+                    guard let url = URL(string: address) else { return }
+                    _ = TranscriptLink.press(url, in: app)
                 }
             }
         }
@@ -389,6 +494,7 @@ extension View {
 /// implementation detail of `TranscriptLink.attributedString(sent:...)` and lives with it.
 private final class SentTurnKey: NSObject {
     let text: String
+    let allowedSchemes = TranscriptLink.allowedSchemes
     let font: NSFont
     let color: NSColor
     let lineSpacing: CGFloat
@@ -403,6 +509,7 @@ private final class SentTurnKey: NSObject {
         self.ground = ground
         var hasher = Hasher()
         hasher.combine(text)
+        hasher.combine(allowedSchemes)
         hasher.combine(font)
         hasher.combine(color)
         hasher.combine(lineSpacing)
@@ -418,6 +525,7 @@ private final class SentTurnKey: NSObject {
         guard let other = object as? SentTurnKey else { return false }
         return cachedHash == other.cachedHash
             && text == other.text
+            && allowedSchemes == other.allowedSchemes
             && font == other.font
             && color == other.color
             && lineSpacing == other.lineSpacing

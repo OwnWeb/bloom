@@ -37,7 +37,7 @@ struct SettingsView: View {
                     navigationRows([.agents, .sessions, .presets, .permissions, .prompts])
                 }
                 Section("Terminal & connections") {
-                    navigationRows([.terminal, .commandLine])
+                    navigationRows([.connections, .terminal, .browserAccess, .passwords, .commandLine, .mail])
                 }
             }
             .listStyle(.sidebar)
@@ -121,12 +121,16 @@ struct SettingsView: View {
         case .menuBar: MenuBarSettingsView(app: app)
         case .notifications: NotificationSettingsView()
         case .agents: AgentsSettingsView()
+        case .connections: ConnectionsSettingsView()
         case .sessions: ModelSettingsView(defaults: defaultsBinding).disabled(!isLoaded)
         case .presets: ModelPresetSettingsView()
         case .permissions: ApprovalSettingsView(defaults: defaultsBinding, isReady: isLoaded)
         case .prompts: PromptSettingsView()
         case .terminal: TerminalSettingsView()
+        case .browserAccess: BrowserAccessSettingsView()
+        case .passwords: PasswordSettingsView()
         case .commandLine: CommandLineSettingsView()
+        case .mail: MailSettingsView()
         }
     }
 }
@@ -135,7 +139,9 @@ struct GeneralSettingsView: View {
     @AppStorage("confirmBeforeArchiving") private var confirmBeforeArchiving = true
     @AppStorage(SidebarPreferences.showsDiffStatsKey)
     private var showsSidebarDiffStats = SidebarPreferences.showsDiffStatsByDefault
+    @AppStorage(OnHoldOrder.storageKey) private var onHoldOrder = OnHoldOrder.fallback.rawValue
     @State private var namesWorkspaces = WorkspaceNamingPreferences().isEnabled
+    @State private var maximumAgentWorkspaces = WorkspaceStartPreferences().maximumChildren
 
     var body: some View {
         Form {
@@ -143,8 +149,15 @@ struct GeneralSettingsView: View {
                 Toggle("Confirm before archiving", isOn: $confirmBeforeArchiving)
             }
 
+            ChatLinkSettingsSection()
+
             Section("Sidebar") {
                 Toggle("Show addition and deletion counts", isOn: $showsSidebarDiffStats)
+                Picker("Order On hold by", selection: $onHoldOrder) {
+                    ForEach(OnHoldOrder.allCases) { order in
+                        Text(order.title).tag(order.rawValue)
+                    }
+                }
             }
 
             DirectorySettingsSection()
@@ -152,6 +165,14 @@ struct GeneralSettingsView: View {
             SleepSettingsSection()
 
             Section("Workspaces") {
+                Stepper(value: $maximumAgentWorkspaces, in: WorkspaceStartPreferences.allowedRange) {
+                    Text("Agent workspace limit: \(maximumAgentWorkspaces)")
+                    Text("Maximum workspaces one agent can have running at once.")
+                }
+                .onChange(of: maximumAgentWorkspaces) { _, value in
+                    WorkspaceStartPreferences().maximumChildren = value
+                }
+
                 Toggle(isOn: $namesWorkspaces) {
                     Text("Name workspaces automatically")
                     Text("Claude uses your first message to suggest a name, without accessing your code.")

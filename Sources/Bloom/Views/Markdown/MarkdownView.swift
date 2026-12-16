@@ -12,8 +12,8 @@ private final class MarkdownBlockBox: NSObject {
     /// Found once, here, because `LinkPolicy.addresses(in:)` walks the whole block tree and every
     /// inline run inside it, and `MarkdownView.body` asked for it in front of blocks that were
     /// already cached: the parse was kept and the walk over its result was not, so a settled row
-    /// paid for it on every pass of the transcript's list. It is a pure function of the blocks, and
-    /// the blocks are what this box exists to hold.
+    /// paid for it on every pass of the transcript's list. It depends on the blocks and the scheme
+    /// allowlist, both included in the parse cache key.
     let addresses: [String]
 
     init(_ blocks: [MarkdownBlock], addresses: [String]) {
@@ -21,8 +21,8 @@ private final class MarkdownBlockBox: NSObject {
         self.addresses = addresses
     }
 
-    convenience init(_ blocks: [MarkdownBlock]) {
-        self.init(blocks, addresses: LinkPolicy.addresses(in: blocks))
+    convenience init(_ blocks: [MarkdownBlock], allowedSchemes: Set<String>) {
+        self.init(blocks, addresses: LinkPolicy.addresses(in: blocks, allowedSchemes: allowedSchemes))
     }
 }
 
@@ -47,9 +47,10 @@ private enum MarkdownParseCache {
     /// A settled answer, parsed once. Nonisolated so a preparation pass can fill this before the
     /// table asks: see `MarkdownPrime`, and `TranscriptPrime` for why the values are safe to share.
     static func parsed(for text: String) -> MarkdownBlockBox {
-        let key = text as NSString
+        let allowedSchemes = TranscriptLink.allowedSchemes
+        let key = (allowedSchemes.sorted().joined(separator: ",") + "\0" + text) as NSString
         if let cached = values.object(forKey: key) { return cached }
-        let box = MarkdownBlockBox(MarkdownParser.parse(text))
+        let box = MarkdownBlockBox(MarkdownParser.parse(text, allowedSchemes: allowedSchemes), allowedSchemes: allowedSchemes)
         values.setObject(box, forKey: key, cost: text.utf8.count)
         return box
     }
@@ -69,12 +70,13 @@ private enum MarkdownParseCache {
     /// The addresses in this one are always empty, and that is not an omission: a run that is
     /// still arriving offers none, so there is nothing for the walk to find and nothing yet worth
     /// finding. See `MarkdownView.body`.
-    @MainActor private static var streamed: (text: String, box: MarkdownBlockBox)?
+    @MainActor private static var streamed: (text: String, allowedSchemes: Set<String>, box: MarkdownBlockBox)?
 
     @MainActor static func streamingParsed(for text: String) -> MarkdownBlockBox {
-        if let streamed, streamed.text == text { return streamed.box }
-        let box = MarkdownBlockBox(MarkdownParser.parse(text), addresses: [])
-        streamed = (text, box)
+        let allowedSchemes = TranscriptLink.allowedSchemes
+        if let streamed, streamed.text == text, streamed.allowedSchemes == allowedSchemes { return streamed.box }
+        let box = MarkdownBlockBox(MarkdownParser.parse(text, allowedSchemes: allowedSchemes), addresses: [])
+        streamed = (text, allowedSchemes, box)
         return box
     }
 }
@@ -94,14 +96,18 @@ enum MarkdownPrime {
 public struct MarkdownView: View {
     private let text: String
     private let isStreaming: Bool
+    /// A later part of a long answer cut into rows: its first block is not the answer's first.
+    private let continuesAnswer: Bool
     @State private var selection = TranscriptTextSelection()
+    @AppStorage(TranscriptLinkPreferences.key) private var allowedLinkSchemes = ""
 
     /// - Parameter isStreaming: whether this text is still being written. It changes nothing about
     ///   what is drawn, only which cache the parse goes through. See
     ///   `MarkdownParseCache.streamingParsed(for:)`.
-    public init(_ text: String, isStreaming: Bool = false) {
+    public init(_ text: String, isStreaming: Bool = false, continuesAnswer: Bool = false) {
         self.text = text
         self.isStreaming = isStreaming
+        self.continuesAnswer = continuesAnswer
     }
 
     public var body: some View {
@@ -116,7 +122,8 @@ public struct MarkdownView: View {
         let parsed = isStreaming
             ? MarkdownParseCache.streamingParsed(for: text)
             : MarkdownParseCache.parsed(for: text)
-        MarkdownBlocksView(blocks: parsed.blocks)
+        MarkdownBlocksView(blocks: parsed.blocks, continuesAnswer: continuesAnswer)
+            .id(allowedLinkSchemes)
             .environment(\.transcriptTextSelection, selection)
             .onAppear { selection.source = text }
             .onChange(of: text) { _, value in selection.source = value }
@@ -144,6 +151,7 @@ extension View {
 }
 
 extension EnvironmentValues {
+    @Entry var markdownProseMeasure: CGFloat = .infinity
     @Entry var markdownIsStreaming: Bool = false
     @Entry var markdownLinkActions = TranscriptLinkActions()
     @Entry var markdownLineSpacingOverride: CGFloat?
@@ -151,6 +159,7 @@ extension EnvironmentValues {
 
 private struct MarkdownBlocksView: View {
     let blocks: [MarkdownBlock]
+    var continuesAnswer = false
     var foreground = Palette.textPrimary
     var copyPrefix = ""
 
@@ -161,7 +170,7 @@ private struct MarkdownBlocksView: View {
             // everywhere below it, and the identity is what it always was: a block's position.
             ForEach(blocks.indices, id: \.self) { offset in
                 MarkdownBlockView(
-                    block: blocks[offset], foreground: foreground, isFirst: offset == 0,
+                    block: blocks[offset], foreground: foreground, isFirst: offset == 0 && !continuesAnswer,
                     copyPrefix: offset == 0 ? copyPrefix : ""
                 )
             }
@@ -185,6 +194,7 @@ private struct MarkdownBlockView: View {
     /// And its line height, which the `Text` branch below inherits through the environment but
     /// the `NSTextView` one has to be handed as a number.
     @Environment(\.chatLineHeight) private var chatLineHeight
+    @Environment(\.markdownProseMeasure) private var proseMeasure
     @Environment(\.markdownIsStreaming) private var isStreaming
     @Environment(\.markdownLinkActions) private var linkActions
     @Environment(\.markdownLineSpacingOverride) private var lineSpacingOverride
@@ -217,20 +227,23 @@ private struct MarkdownBlockView: View {
         switch block {
         case let .paragraph(inline):
             inlineText(inline, rung: Typo.body, color: foreground)
+                .frame(maxWidth: proseMeasure, alignment: .leading)
         case let .heading(level, inline):
             // Three real steps rather than one. Every level used to land on reading size and
             // differ only in weight, so an agent that structured its answer with headings got a
             // wall of bold sentences and no structure at all.
             inlineText(inline, rung: Self.headingFont(level), color: foreground)
+                .frame(maxWidth: proseMeasure, alignment: .leading)
                 .padding(.top, isFirst ? 0 : MarkdownMetrics.headingLead)
-        case let .codeBlock(code, language, _):
-            CodeBlockView(code: code, language: language)
+        case let .codeBlock(code, language, info):
+            CodeBlockView(code: code, language: language, info: info)
         case let .bulletList(items, tight):
             list(items: items, start: nil, tight: tight)
         case let .numberedList(start, items, tight):
             list(items: items, start: start, tight: tight)
         case let .taskList(items):
             taskList(items)
+                .frame(maxWidth: proseMeasure, alignment: .leading)
         case let .blockQuote(blocks):
             HStack(alignment: .top, spacing: TranscriptLayout.block) {
                 Rectangle()
@@ -471,7 +484,7 @@ enum InlineNSAttributes {
                 let start = output.length
                 render(text, font: font, code: code, color: color, traits: traits, into: output)
                 if let target = SourceReference.url(url) ?? URL(string: url),
-                   LinkPolicy.opens(target) || SourceReference.location(target) != nil {
+                   TranscriptLink.opens(target) || SourceReference.url(url) != nil {
                     output.addAttribute(
                         .link, value: target,
                         range: NSRange(location: start, length: output.length - start)
@@ -515,6 +528,7 @@ enum InlineNSAttributes {
 
 private final class InlineAttributesKey: NSObject {
     let inline: [MarkdownInline]
+    let allowedSchemes = TranscriptLink.allowedSchemes
     let font: Font
     let code: Font
     let color: Color
@@ -596,6 +610,7 @@ private final class InlineAttributesKey: NSObject {
         guard let other = object as? InlineAttributesKey else { return false }
         return cachedHash == other.cachedHash
             && inline == other.inline
+            && allowedSchemes == other.allowedSchemes
             && font == other.font
             && code == other.code
             && color == other.color
@@ -614,7 +629,7 @@ private final class InlineAttributesBox {
 /// cached value cannot cross between structurally equal text rendered with different presentation,
 /// which now includes the same paragraph seen in two different conversation faces.
 @MainActor
-private enum InlineAttributes {
+enum InlineAttributes {
     private static let values: NSCache<InlineAttributesKey, InlineAttributesBox> = {
         let cache = NSCache<InlineAttributesKey, InlineAttributesBox>()
         cache.countLimit = 1_000
@@ -635,7 +650,7 @@ private enum InlineAttributes {
         return value
     }
 
-    private static func render(
+    static func render(
         _ values: [MarkdownInline],
         font: Font,
         code: Font,
@@ -672,7 +687,7 @@ private enum InlineAttributes {
                 // nothing when clicked, then flipped to plain text as the row settled, which is
                 // the settle-jump this renderer pair exists to prevent.
                 if let target = SourceReference.url(url) ?? URL(string: url),
-                   LinkPolicy.opens(target) || SourceReference.location(target) != nil {
+                   TranscriptLink.opens(target) || SourceReference.url(url) != nil {
                     var child = render(text, font: font, code: code, color: Palette.link, intents: intents)
                     child.foregroundColor = Palette.link
                     child.underlineStyle = .single

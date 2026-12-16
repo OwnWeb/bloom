@@ -88,11 +88,19 @@ final class WorkspaceTabsStore {
     /// of an entry, which is what makes it free.
     private var arrangements: [String: Arrangement] = [:]
 
-    /// Which tab each workspace is in. In memory only, and deliberately so: an unsplit selection
-    /// was never persisted before either, because `CenterPaneStore.persist` removed the key
-    /// whenever the column was down to one pane. A launch has always opened on the active
-    /// conversation and it still does.
-    private var selected: [WorkspaceID: PaneContent] = [:]
+    /// Which tab each workspace is in, written through on every change so a relaunch reopens it.
+    ///
+    /// The observer rather than a write in `select`, because seven paths move a selection (a
+    /// close, a reveal, `/clear`, a tab renamed by surgery) and a key that missed one would
+    /// reopen on a tab that has gone or been renamed. A stale key costs nothing either way:
+    /// `selectedTab` ignores a choice the strip no longer holds.
+    private var selected: [WorkspaceID: PaneContent] = [:] {
+        didSet { persistSelection(changedFrom: oldValue) }
+    }
+
+    /// Told after a tab is chosen, with the tab it replaced, so `AppModel` can file the move in the
+    /// navigation history without the store knowing the model exists.
+    @ObservationIgnored var onTabSelected: ((_ workspace: WorkspaceID, _ tab: PaneContent, _ previous: PaneContent?) -> Void)?
 
     /// Opening order across chats and tools, updated when either list changes or a tab is dragged.
     private var stripOrders: [WorkspaceID: [PaneContent]] = [:]
@@ -166,6 +174,21 @@ final class WorkspaceTabsStore {
             }
             stripOrders[workspaceID] = order
         }
+
+        var restored: [WorkspaceID: PaneContent] = [:]
+        for (key, value) in snapshot
+        where key.hasPrefix(TabDefaults.selectionPrefix) {
+            let workspaceID = WorkspaceID(String(key.dropFirst(TabDefaults.selectionPrefix.count)))
+            guard let data = value as? Data,
+                  let tab = try? JSONDecoder().decode(PaneContent.self, from: data) else {
+                // Same terms as an unreadable order: losing it opens the workspace on its active
+                // conversation, which is one click from where it was.
+                defaults.removeObject(forKey: key)
+                continue
+            }
+            restored[workspaceID] = tab
+        }
+        selected = restored
     }
 
     // MARK: - Reading
@@ -211,7 +234,7 @@ final class WorkspaceTabsStore {
               layout(of: current).panes.allSatisfy({ self.content(of: $0, in: current) == content })
         else { return }
         if let next = TabClosure.selectionAfterClosing(content, selected: current, tabs: entries) {
-            select(next, in: model)
+            select(next, in: model, recordingNavigation: false)
         }
     }
 
@@ -262,6 +285,31 @@ final class WorkspaceTabsStore {
             }
         }
         return entries.first
+    }
+
+    /// The conversation the remembered tab has the keyboard in, or nil when that tab's focused
+    /// pane is a shell or a page.
+    ///
+    /// For `WorkspaceModel.reloadSessions` to pick its first active session with. A restored
+    /// selection never went through `select`, so nothing adopted its chat, and the toolbar and the
+    /// inspector would otherwise speak about the first chat while another one is in front.
+    func rememberedChat(in workspaceID: WorkspaceID) -> SessionID? {
+        guard let tab = selected[workspaceID],
+              case .chat(let sessionID) = content(of: focusedPane(of: tab), in: tab) else { return nil }
+        return sessionID
+    }
+
+    private func persistSelection(changedFrom previous: [WorkspaceID: PaneContent]) {
+        let defaults = UserDefaults.standard
+        for workspaceID in Set(previous.keys).union(selected.keys)
+        where previous[workspaceID] != selected[workspaceID] {
+            let key = TabDefaults.selectionKey(workspaceID)
+            guard let tab = selected[workspaceID], let data = try? JSONEncoder().encode(tab) else {
+                defaults.removeObject(forKey: key)
+                continue
+            }
+            defaults.set(data, forKey: key)
+        }
     }
 
     private func persistStrip(_ workspaceID: WorkspaceID) {
@@ -335,11 +383,13 @@ final class WorkspaceTabsStore {
     /// request button all speak about one conversation, so a tab whose focused pane is a chat says
     /// which one that is. A tab whose focused pane is a shell or a page says nothing about it and
     /// leaves the last answer standing, which is what clicking a terminal tab has always done.
-    func select(_ tab: PaneContent, in model: WorkspaceModel) {
+    func select(_ tab: PaneContent, in model: WorkspaceModel, recordingNavigation: Bool = true) {
+        let previous = selectedTab(in: model)
         // A selected tab remains clickable. Do not turn that click into an observed dictionary
         // mutation and a redraw of the strip and panes when the selection did not move.
         if selected[model.workspace.id] != tab { selected[model.workspace.id] = tab }
         adoptActiveSession(of: tab, in: model)
+        if recordingNavigation { onTabSelected?(model.workspace.id, tab, previous) }
     }
 
     /// Next Tab and Previous Tab, which is the pointer-free way round the strip.
@@ -385,8 +435,10 @@ final class WorkspaceTabsStore {
                   .first(where: { self.content(of: $0, in: owner) == content })
         else { return }
 
+        let previous = selectedTab(in: model)
         selected[model.workspace.id] = owner
         focus(pane, in: owner, of: model)
+        onTabSelected?(model.workspace.id, owner, previous)
     }
 
     /// A pane the user clicked into. No focus request: it already has the keyboard, and asking for

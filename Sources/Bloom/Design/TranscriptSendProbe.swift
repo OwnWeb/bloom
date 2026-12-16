@@ -34,15 +34,22 @@ enum TranscriptSendProbe {
         }
     }
 
+    private static let answerHeight: CGFloat = 400
+    private static let framesBeforeStop = 3
+
     private static func run() async {
         let controller = TranscriptTableController()
         let follower = TranscriptLiveEndFollower()
-        follower.onStart = { controller.followerTookOver() }
-        follower.onStop = { controller.followerHandedBack() }
-        follower.onRest = { controller.goToEnd() }
+        follower.onFrame = { controller.advanceTravel(by: $0) }
+        follower.onHalt = { controller.settleTravel() }
+        // The follower runs only in a frontmost column of an active window, which this window never
+        // is: said here, or the probe measures the table's instant pin with no follower at all.
+        follower.isColumnActive = true
+        follower.isWindowActive = true
         let environment = TranscriptRowEnvironment(
             app: AppModel(), hoverHost: TranscriptHoverHost(), bubbleWidth: TranscriptBubbleWidth(),
-            linkActions: TranscriptLinkActions(), fontScale: 1, chatFont: .standard,
+            conversation: TranscriptConversationSelection(),
+            linkActions: TranscriptLinkActions(), table: controller, fontScale: 1, chatFont: .standard,
             lineHeight: .defaultChoice, reduceMotion: false
         )
         let window = NSWindow(
@@ -84,13 +91,14 @@ enum TranscriptSendProbe {
             let visible = held.includingAppendedRows(previousCount: 1, rowCount: phase >= 2 ? 2 : 1)
             if visible.end == 2 { rows.append(message(.row(101), visible: true)) }
             let activityHeight = TranscriptLayout.rowHeight + TranscriptLayout.block
-            if phase == 3 { rows.append(entry(.row(102), text: "Completed", height: activityHeight)) }
+            if phase >= 3 { rows.append(entry(.row(102), text: "Completed", height: activityHeight)) }
+            if phase >= 4 { rows.append(entry(.row(103), text: "Answer", height: Self.answerHeight)) }
             rows.append(message(.sending, visible: phase == 1))
             let showsActivity = phase > 0 && phase < 3
             rows.append(TranscriptTableEntry(
                 id: .streaming, contentKey: TranscriptContentKey { $0.combine("activity"); $0.combine(showsActivity) },
                 minimumHeight: showsActivity ? activityHeight : 0,
-                fixedHeight: phase == 3 ? 0 : nil,
+                fixedHeight: phase >= 3 ? 0 : nil,
                 content: {
                     AnyView(ActivityRow(activity: activity)
                         .frame(minHeight: showsActivity ? activityHeight : 0))
@@ -102,8 +110,10 @@ enum TranscriptSendProbe {
         func root(phase: Int) -> TranscriptTable {
             TranscriptTable(
                 entries: entries(phase: phase), session: SessionID("send-probe"), controller: controller,
+                heightMemory: nil,
                 scale: 1, rowEnvironment: environment, onGeometryChange: { _ in }, onSettled: {},
-                onLiveScrollChange: { follower.isPaused = $0 }, onContentWillChange: { follower.nudge() }
+                onLiveScrollChange: { _ in }, travelsToEnd: { follower.travelsNow },
+                onTravel: { follower.wake() }
             )
         }
         let host = NSHostingView(rootView: root(phase: 0))
@@ -133,7 +143,8 @@ enum TranscriptSendProbe {
         host.layoutSubtreeIfNeeded()
         let beginning = scroll.contentView.bounds.minY
         check(abs(beginning - before) <= 1, "send jumped to the new end before its first animation frame")
-        check(follower.isFollowing, "follower did not take ownership before insertion")
+        // A short conversation does not grow, so it has nothing to travel.
+        if !isShort { check(controller.isTravelling, "the send opened no travel to the end") }
         if let table = scroll.documentView as? NSTableView {
             let bubbleTop = table.rect(ofRow: history.count + 1).minY - beginning
             if isShort {
@@ -186,6 +197,19 @@ enum TranscriptSendProbe {
         if let low = heights.min(), let high = heights.max() {
             check(high - low <= 1, "temporary and saved message handoff exposed a transient height")
         }
+        // A clock stopped mid travel, a window sent behind another: the place is still the end, so
+        // the travel is settled rather than left short of it.
+        host.rootView = root(phase: 4)
+        host.layoutSubtreeIfNeeded()
+        for _ in 0..<Self.framesBeforeStop {
+            follower.advance(at: CACurrentMediaTime())
+            try? await Task.sleep(for: .milliseconds(8))
+        }
+        let behind = scroll.distanceFromEnd
+        follower.stop()
+        host.layoutSubtreeIfNeeded()
+        check(behind > 1, "the follower had no travel left to stop")
+        check(scroll.distanceFromEnd <= 1, "a follower stopped mid travel left the view behind the end")
         check(!window.isVisible, "the probe displayed a window")
         follower.stop()
         let result: [String: Any] = [

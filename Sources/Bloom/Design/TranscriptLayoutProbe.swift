@@ -55,10 +55,13 @@ enum TranscriptLayoutProbe {
         entries.append(.bottomSpacing)
         let view = TranscriptTable(
             entries: entries, session: SessionID("layout-probe"), controller: controller,
+            heightMemory: nil,
             scale: ChatTextSize.defaultChoice.scale,
             rowEnvironment: TranscriptRowEnvironment(
                 app: app, hoverHost: TranscriptHoverHost(), bubbleWidth: TranscriptBubbleWidth(),
-                linkActions: TranscriptLinkActions(), fontScale: ChatTextSize.defaultChoice.scale,
+                conversation: TranscriptConversationSelection(),
+                linkActions: TranscriptLinkActions(), table: controller,
+                fontScale: ChatTextSize.defaultChoice.scale,
                 chatFont: .standard, lineHeight: .defaultChoice, reduceMotion: true
             ),
             onGeometryChange: { _ in }, onSettled: {}, onLiveScrollChange: { _ in }

@@ -21,6 +21,17 @@ struct TranscriptEntryChangeTests {
 
     // MARK: - Nothing moved
 
+    @Test("the entries before the first one put in or taken out keep their place")
+    func unmovedPrefix() {
+        let old = [1, 2, 3, 4, 90, 91]
+        let appended = TranscriptEntryChange.between(old, [1, 2, 3, 4, 5, 6, 90, 91])
+        #expect(appended.unmovedPrefix(count: 8) == 4)
+        let removed = TranscriptEntryChange.between(old, [1, 2, 90, 91])
+        #expect(removed.unmovedPrefix(count: 4) == 2)
+        #expect(TranscriptEntryChange.between(old, old).unmovedPrefix(count: 6) == 6)
+        #expect(TranscriptEntryChange.rebuilt.unmovedPrefix(count: 6) == 0)
+    }
+
     @Test("the same entries in the same order")
     func same() {
         #expect(TranscriptEntryChange.between(drawn([1, 2, 3]), drawn([1, 2, 3])) == .same)
@@ -226,6 +237,19 @@ struct TranscriptEntryChangeTests {
         let open = turn([.fold(1)] + rows([1, 2, 3, 4, 5, 6, 7, 8]))
         #expect(TranscriptEntryChange.between(folded, open) == .grew(head: 3..<10, tail: 0..<0))
         #expect(TranscriptEntryChange.between(open, folded) == .shrank(head: 3..<10, tail: 0..<0))
+    }
+
+    @Test("closing a turn hides only work between the prompt and final answer")
+    func completedTurnDisclosure() {
+        let open = turn([.turnFold(1), .fold(1)] + rows([1, 2, 3, 4, 5, 6]))
+        let closed = turn([.turnFold(1)] + rows([5, 6]))
+        if case .shrank = TranscriptEntryChange.between(open, closed) {
+            // The final answer and result stay below the disclosure.
+            #expect(closed.contains(.row(5)))
+            #expect(closed.contains(.row(6)))
+        } else {
+            Issue.record("closing the work rebuilt the transcript")
+        }
     }
 
     /// **And the shape that would happen if the turns were computed in the body rather than held

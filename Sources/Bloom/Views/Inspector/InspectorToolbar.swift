@@ -74,6 +74,10 @@ struct InspectorToolbar: View {
 
             }
 
+            // Keyed by repository so its `@AppStorage` key follows a switch of workspace.
+            PreferredEditorButton(workspace: model.workspace)
+                .id(model.workspace.repoID)
+
             // No Refresh. The list keeps itself current: `AppModel`'s poll re-reads the selected
             // workspace's changed files while the app is frontmost, and a finished turn re-reads
             // them at once. A button asking the reader to do the app's job was only ever covering
@@ -184,6 +188,7 @@ struct InspectorToolbar: View {
     /// one file inside it, and the field holding a word is what says the list below is showing
     /// fewer.
     private func title(for tab: InspectorTab) -> String {
+        if tab == .checks { return model.forge.checks }
         guard tab == .changes, model.inspectorTab != .history, !model.changedFiles.isEmpty else { return tab.rawValue }
         return "\(tab.rawValue) (\(Set(model.changedFiles.map(\.path)).count))"
     }

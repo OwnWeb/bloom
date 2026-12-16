@@ -20,6 +20,8 @@ public struct CrewMessage: Sendable, Equatable, Codable {
     public enum Event: String, Sendable, Codable {
         /// The first row of a subagent's own chat: the task it was started with.
         case brief
+        /// The first row of a chat another chat opened with `chat_create`.
+        case opening
         /// Another agent said something to this one.
         case said
         /// Bloom reporting that an agent's turn ended. Not an agent talking.
@@ -34,6 +36,8 @@ public struct CrewMessage: Sendable, Equatable, Codable {
         /// about has come to rest in the other workspace: finished, failed, stuck on the owner,
         /// or archived. A fact, like `.stopped`. See `WorkspaceDoneNotice`.
         case workspaceDone = "workspace_done"
+        /// The owner ran a chat code block in a terminal, and its output is ready.
+        case terminalRun = "terminal_run"
     }
 
     /// Who is speaking, which is what the rule down the left is coloured by. A fact is Bloom's own
@@ -101,6 +105,11 @@ public struct CrewMessage: Sendable, Equatable, Codable {
         CrewMessage(
             event: .brief, sender: .orchestrator, from: orchestrator, text: task, sent: task
         )
+    }
+
+    /// What another chat opened this one with. Unwrapped like a brief, so a slash command runs.
+    public static func opening(from chat: String, text: String) -> CrewMessage {
+        CrewMessage(event: .opening, sender: .orchestrator, from: chat, text: text, sent: text)
     }
 
     /// Bloom telling an orchestrator that one of its subagents has stopped, carrying what that

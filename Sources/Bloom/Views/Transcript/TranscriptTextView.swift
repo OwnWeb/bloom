@@ -33,10 +33,12 @@ struct TranscriptLinkActions: Sendable, Equatable {
     enum Identity: Hashable, Sendable {
         /// The default value, which does nothing at all.
         case inert
-        case workspace(WorkspaceID?, pane: String?)
+        /// The session is part of it because an edited code block is attached to the conversation
+        /// it was edited in, and a pane switching conversations keeps its name.
+        case workspace(WorkspaceID?, pane: String?, session: SessionID?)
         /// The same, with a file chip's door added. Its own case because a value that can open a
         /// file must never compare equal to one that cannot.
-        case workspaceOpeningFiles(WorkspaceID?, pane: String?)
+        case workspaceOpeningFiles(WorkspaceID?, pane: String?, session: SessionID?)
     }
 
     var identity: Identity = .inert
@@ -65,6 +67,24 @@ struct TranscriptLinkActions: Sendable, Equatable {
     var previewFile: @MainActor @Sendable (String) -> URL? = { _ in nil }
 
     var previewSource: @MainActor @Sendable (URL) -> URL? = { _ in nil }
+    /// Puts a code block the reader edited into its own conversation's composer as an attachment,
+    /// under the name given, answering whether it arrived. Nil where there is no conversation to
+    /// attach to, and the fence then offers no edit button at all.
+    var attachEditedCode: (@MainActor @Sendable (_ code: String, _ filename: String) async -> Bool)?
+
+    var runInTerminal: (@MainActor @Sendable (_ code: String) async -> Void)?
+
+    /// Rewinds the conversation, and the files when `files`, to before the owner's message
+    /// at `seq`. Nil where the chat is not one Bloom can rewind. See `TranscriptModel.rewind`.
+    var rewind: (@MainActor @Sendable (_ seq: Int, _ files: Bool) -> Void)?
+
+    /// The conversation these actions belong to, which keys a code block's draft.
+    var session: SessionID? {
+        switch identity {
+        case .inert: nil
+        case .workspace(_, _, let session), .workspaceOpeningFiles(_, _, let session): session
+        }
+    }
 
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.identity == rhs.identity }
 }
@@ -112,7 +132,11 @@ struct FileChipHover: Equatable, Sendable {
 /// laying out an attributed string that someone else composed.
 struct TranscriptTextView: NSViewRepresentable {
     var text: NSAttributedString
+    /// A streamed answer, rendered again on every delta. See `LinkTextView.fixedWidthLayout`.
+    var growsAtEnd = false
     @Environment(\.transcriptTextSelection) private var selection
+    @Environment(\.transcriptConversationSelection) private var conversation
+    @Environment(\.transcriptEntryID) private var entryID
     /// The ink a link is drawn in when the pointer is elsewhere. The underline is not part of it:
     /// see `LinkTextView.hovered`.
     var linkColor: NSColor
@@ -121,9 +145,14 @@ struct TranscriptTextView: NSViewRepresentable {
     /// says so.
     var selectionColor: NSColor = .selectedTextBackgroundColor
     var alignsBubbleInk = false
+    /// Set by a code block, whose horizontal scroll view is the one this text sits in.
+    var overlaysScroller = false
     var copyPrefix = ""
     var copySeparatorBefore = "\n\n"
     var actions = TranscriptLinkActions()
+    /// A click that selected nothing and landed on no link, for text drawn inside a control.
+    /// Reported only for text joined to a selection, which is what tracks the press.
+    var onPlainClick: (@MainActor () -> Void)?
 
     func makeCoordinator() -> Coordinator { Coordinator(actions: actions) }
 
@@ -194,9 +223,12 @@ struct TranscriptTextView: NSViewRepresentable {
 
     static func dismantleNSView(_ view: LinkTextView, coordinator: Coordinator) {
         view.answerSelection?.unregister(view)
+        view.conversationSelection?.unregister(view)
     }
 
     private func apply(to view: LinkTextView) {
+        view.growsAtEnd = growsAtEnd
+        view.onPlainClick = onPlainClick
         view.copyPrefix = copyPrefix
         view.copySeparatorBefore = copySeparatorBefore
         if view.answerSelection !== selection {
@@ -204,12 +236,16 @@ struct TranscriptTextView: NSViewRepresentable {
             view.answerSelection = selection
             selection?.register(view)
         }
-        if view.textStorage?.isEqual(to: text) != true {
-            view.textStorage?.setAttributedString(text)
-            view.bubbleAlignmentWidth = nil
-            view.lastMeasurement = nil
+        view.entryID = entryID
+        if view.conversationSelection !== conversation {
+            view.conversationSelection?.unregister(view)
+            view.conversationSelection = conversation
+            conversation?.register(view)
         }
+        view.applyMeasuredText(text)
+        conversation?.adopt(view)
         view.linkColor = linkColor
+        view.overlaysScroller = overlaysScroller
         // No underline at rest. The pointing hand is asked for here and set for real in
         // `LinkTextView.pointer`: this dictionary only reaches the screen through the cursor
         // tracking `updateTrackingAreas` used to throw away, and one mechanism that has been
@@ -249,7 +285,7 @@ struct TranscriptTextView: NSViewRepresentable {
         // out again at 80 and wrapped: two lines of ink in a bubble one line tall, the second
         // drawn over the caption under it, and the bubble narrower than its own words. A width a
         // run has reported must be a width it fits in when it is handed it back, which only the
-        // exact proposal promises. Repeated proposals are still answered from `lastMeasurement`,
+        // exact proposal promises. Repeated proposals are still answered from `measurements`,
         // and the pane itself reflows in steps during a drag, which is where the saving is.
         let width = TranscriptTextMeasure.layoutWidth(proposed: proposed)
         // Only when it has actually moved. Whether TextKit throws its layout away on being handed
@@ -258,37 +294,52 @@ struct TranscriptTextView: NSViewRepresentable {
         // proposals a `.textSelection(.enabled)` block generates repeat the same widths. Not
         // depending on the answer costs one comparison.
         let wanted = CGSize(width: width, height: CGFloat.greatestFiniteMagnitude)
-        if let last = nsView.lastMeasurement,
-           last.proposedWidth == proposed,
-           last.layoutWidth == width,
-           last.alignsBubbleInk == alignsBubbleInk,
-           container.containerSize == wanted {
-            return last.size
+        let key = TranscriptTextMeasureCache<LinkTextView.Measurement>.Key(
+            proposed: proposed, alignsBubbleInk: alignsBubbleInk
+        )
+        // **An answer already given is given again without typesetting**, whichever question came
+        // in between. See `TranscriptTextMeasureCache` for the multi-second switches this was.
+        //
+        // Outside a streamed answer (see below) the container follows the question, as it did when
+        // every question was typeset, because the view draws at whatever width it was last asked
+        // about. Setting a container's size only marks the layout stale, so TextKit lays the run out
+        // when it is next drawn or hit tested, at the width the pass left it at, instead of once per
+        // question.
+        if let known = nsView.measurement(for: key) {
+            if !nsView.growsAtEnd, container.containerSize != wanted { container.containerSize = wanted }
+            nsView.bubbleInkOffset = known.bubbleInkOffset
+            nsView.bubbleAlignmentWidth = alignsBubbleInk ? width : nil
+            nsView.lastReportedMeasurement = (known.size, alignsBubbleInk)
+            return known.size
         }
-        if container.containerSize != wanted { container.containerSize = wanted }
-        layout.ensureLayout(for: container)
+        // A streamed answer is measured away from the container it draws in, which keeps the
+        // width it was placed at. See `LinkTextView.fixedWidthLayout`.
+        let measuring = nsView.growsAtEnd ? nsView.fixedWidthLayout(width: width) : nil
+        if measuring == nil, container.containerSize != wanted { container.containerSize = wanted }
+        let (measuredLayout, measuredContainer) = measuring ?? (layout, container)
+        measuredLayout.ensureLayout(for: measuredContainer)
         if alignsBubbleInk {
             if nsView.bubbleAlignmentWidth != width {
-                nsView.bubbleInkOffset = BubbleTextAlignment.offset(layout: layout, container: container)
+                nsView.bubbleInkOffset = BubbleTextAlignment.offset(layout: measuredLayout, container: measuredContainer)
                 nsView.bubbleAlignmentWidth = width
             }
         } else {
             nsView.bubbleInkOffset = 0
             nsView.bubbleAlignmentWidth = nil
         }
-        let used = layout.usedRect(for: container)
+        let used = measuredLayout.usedRect(for: measuredContainer)
         let size = TranscriptTextMeasure.size(
-            widestLine: Double(widestLine(layout, in: container)),
+            widestLine: Double(widestLine(measuredLayout, in: measuredContainer)),
             usedHeight: Double(used.height),
             proposed: proposed,
-            lineHeight: Double(lineHeight(nsView, layout)),
+            lineHeight: Double(lineHeight(nsView, measuredLayout)),
             hasGlyphs: (nsView.textStorage?.length ?? 0) > 0
         )
         let result = CGSize(width: size.width, height: size.height)
-        nsView.lastMeasurement = LinkTextView.Measurement(
-            proposedWidth: proposed, layoutWidth: width,
-            alignsBubbleInk: alignsBubbleInk, size: result
+        nsView.remember(
+            LinkTextView.Measurement(size: result, bubbleInkOffset: nsView.bubbleInkOffset), for: key
         )
+        nsView.lastReportedMeasurement = (result, alignsBubbleInk)
         return result
     }
 
@@ -346,7 +397,8 @@ struct TranscriptTextView: NSViewRepresentable {
         init(actions: TranscriptLinkActions) { self.actions = actions }
 
         func textViewDidChangeSelection(_ notification: Notification) {
-            guard let view = notification.object as? LinkTextView else { return }
+            guard let view = notification.object as? LinkTextView,
+                  view.conversationSelection?.isApplying != true else { return }
             view.answerSelection?.nativeSelectionChanged(in: view)
         }
 
@@ -411,24 +463,118 @@ private final class TranscriptLayoutManager: NSLayoutManager {
 
 /// The text view itself: hover, and the menu over a link.
 final class LinkTextView: NSTextView, HoverQuickLookSource {
+    var growsAtEnd = false {
+        didSet { if !growsAtEnd { dropFixedWidthLayouts() } }
+    }
+
+    /// One layout per width asked (minimum, ideal, placed), sharing the storage. One container
+    /// switching widths retypeset the whole answer per question: 36 ms per delta at 14,000
+    /// characters, against 0.4 ms when each width keeps its layout and only the tail is redone.
+    private var fixedWidthLayouts: [CGFloat: NSLayoutManager] = [:]
+    /// A divider drag asks about a new width on every frame, so old widths are let go past this.
+    private static let fixedWidthLayoutLimit = 4
+
+    func fixedWidthLayout(width: CGFloat) -> (NSLayoutManager, NSTextContainer)? {
+        if let layout = fixedWidthLayouts[width], let container = layout.textContainers.first {
+            return (layout, container)
+        }
+        guard let storage = textStorage, let drawing = layoutManager else { return nil }
+        if fixedWidthLayouts.count >= Self.fixedWidthLayoutLimit { dropFixedWidthLayouts() }
+        let layout = NSLayoutManager()
+        layout.usesFontLeading = drawing.usesFontLeading
+        layout.typesetterBehavior = drawing.typesetterBehavior
+        let container = NSTextContainer(size: CGSize(width: width, height: CGFloat.greatestFiniteMagnitude))
+        container.lineFragmentPadding = textContainer?.lineFragmentPadding ?? 0
+        layout.addTextContainer(container)
+        storage.addLayoutManager(layout)
+        fixedWidthLayouts[width] = layout
+        return (layout, container)
+    }
+
+    private func dropFixedWidthLayouts() {
+        for layout in fixedWidthLayouts.values { textStorage?.removeLayoutManager(layout) }
+        fixedWidthLayouts.removeAll()
+    }
+
+    /// The last text handed in, compared rather than the storage: the storage spreads each
+    /// paragraph's style over its separator, so it differed from every new rendering after the
+    /// first paragraph.
+    private var appliedText = NSAttributedString()
+
+    /// Only the part after the first difference is replaced, so TextKit keeps the layout above it.
+    /// See `AttributedTextDivergence`.
+    func applyMeasuredText(_ text: NSAttributedString) {
+        guard text !== appliedText, let storage = textStorage else { return }
+        let from = AttributedTextDivergence.firstDifference(appliedText, text)
+        appliedText = text
+        guard from < storage.length || from < text.length else { return }
+        storage.beginEditing()
+        storage.replaceCharacters(
+            in: NSRange(location: from, length: storage.length - from),
+            with: text.attributedSubstring(from: NSRange(location: from, length: text.length - from))
+        )
+        storage.endEditing()
+        bubbleAlignmentWidth = nil
+        measurements.removeAll()
+        lastReportedMeasurement = nil
+    }
+
     weak var answerSelection: TranscriptTextSelection?
+    var overlaysScroller = false
+    weak var conversationSelection: TranscriptConversationSelection?
+    /// The table entry this text is drawn in, which orders it among the rows of the conversation.
+    var entryID: TranscriptEntryID?
+    var selectionPlace: TranscriptSelection.Place? { entryID?.selectionPlace }
     var copyPrefix = ""
     var copySeparatorBefore = "\n\n"
+    var onPlainClick: (@MainActor () -> Void)?
+
+    /// `sizeThatFits` leaves the container at its last question's width, which can be a probe
+    /// rather than the placed frame. See `TranscriptTextMeasure.needsRelayoutAtFrame`.
+    override func viewWillDraw() {
+        if growsAtEnd, let container = textContainer, container.containerSize.width != bounds.width {
+            container.containerSize = CGSize(width: bounds.width, height: CGFloat.greatestFiniteMagnitude)
+        } else if !growsAtEnd, let container = textContainer, let measured = lastReportedMeasurement,
+           TranscriptTextMeasure.needsRelayoutAtFrame(
+               containerWidth: Double(container.containerSize.width),
+               frameWidth: Double(bounds.width),
+               reportedWidth: Double(measured.size.width)
+           ) {
+            container.containerSize = CGSize(width: bounds.width, height: CGFloat.greatestFiniteMagnitude)
+            lastReportedMeasurement = nil
+            if measured.alignsBubbleInk, let layout = layoutManager {
+                layout.ensureLayout(for: container)
+                bubbleInkOffset = BubbleTextAlignment.offset(layout: layout, container: container)
+                bubbleAlignmentWidth = bounds.width
+            }
+        }
+        super.viewWillDraw()
+    }
+
+    /// Whether whoever has the keyboard is selecting this view's text along with its own.
+    private var isSelectedWithTheKeyboardOwner: Bool {
+        guard let window, window.isKeyWindow else { return false }
+        let owner = window.firstResponder
+        if let conversationSelection, conversationSelection.isActive, conversationSelection.owns(owner) {
+            return owner !== self
+        }
+        guard let owner = owner as? LinkTextView, owner !== self, let answerSelection else { return false }
+        return owner.answerSelection === answerSelection
+    }
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         // AppKit highlights only the first responder in the active colour. The other paragraphs
         // in one answer looked deselected even though Copy included them. Draw their selection
-        // with the same ink while the answer owns the keyboard.
-        guard let answerSelection, let window, window.isKeyWindow,
-              let owner = window.firstResponder as? LinkTextView,
-              owner !== self, owner.answerSelection === answerSelection,
+        // with the same ink while the answer, or the whole conversation, owns the keyboard.
+        guard isSelectedWithTheKeyboardOwner,
               let layout = layoutManager, let container = textContainer else { return }
         let range = selectedRange()
         guard range.length > 0 else { return }
         let glyphs = layout.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
         let origin = textContainerOrigin
-        NSColor.selectedTextBackgroundColor.setFill()
+        let fill = selectedTextAttributes[.backgroundColor] as? NSColor ?? .selectedTextBackgroundColor
+        fill.setFill()
         layout.enumerateEnclosingRects(
             forGlyphRange: glyphs, withinSelectedGlyphRange: glyphs, in: container
         ) { rect, _ in
@@ -437,40 +583,69 @@ final class LinkTextView: NSTextView, HoverQuickLookSource {
         layout.drawGlyphs(forGlyphRange: glyphs, at: origin)
     }
 
+    /// Paging or an arrow moving the selection scrolls the transcript, and is the reader's.
+    override func keyDown(with event: NSEvent) {
+        enclosingTranscriptScroll?.keyWillScroll(event)
+        super.keyDown(with: event)
+    }
+
     override func resignFirstResponder() -> Bool {
         let resigned = super.resignFirstResponder()
-        if resigned, let selection = answerSelection {
-            // Resignation happens before AppKit installs the next responder. A click in another
-            // block of this answer keeps the selection; leaving the answer clears every block.
-            Task { @MainActor [weak self, weak selection] in
-                guard let self, let selection,
-                      (window?.firstResponder as? LinkTextView)?.answerSelection !== selection else { return }
-                selection.clear()
+        guard resigned, answerSelection != nil || conversationSelection != nil else { return resigned }
+        // Resignation happens before AppKit installs the next responder. A click in another
+        // block of this answer keeps the selection; leaving the answer clears every block. While
+        // the conversation holds a selection the table has taken the keyboard, which is not
+        // leaving it.
+        Task { @MainActor [weak self, weak answerSelection, weak conversationSelection] in
+            guard let self else { return }
+            if let conversationSelection, conversationSelection.isActive {
+                if !conversationSelection.owns(window?.firstResponder) { conversationSelection.cancel() }
+                return
             }
+            let next = window?.firstResponder as? LinkTextView
+            if let answerSelection, next?.answerSelection !== answerSelection { answerSelection.clear() }
         }
         return resigned
     }
 
     override func selectAll(_ sender: Any?) {
-        guard let answerSelection else { super.selectAll(sender); return }
-        answerSelection.selectAll()
+        if let conversationSelection {
+            conversationSelection.selectAll()
+        } else if let answerSelection {
+            answerSelection.selectAll()
+        } else {
+            super.selectAll(sender)
+        }
     }
 
     override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
-        if item.action == #selector(copy(_:)), let answerSelection {
-            return !answerSelection.selectedText.isEmpty
-        }
+        guard item.action == #selector(copy(_:)) else { return super.validateUserInterfaceItem(item) }
+        if let everything = conversationSelection?.selectedText { return !everything.isEmpty }
+        if let answerSelection { return !answerSelection.selectedText.isEmpty }
         return super.validateUserInterfaceItem(item)
     }
 
     override func copy(_ sender: Any?) {
-        guard let answerSelection else { super.copy(sender); return }
-        TranscriptLink.copy(answerSelection.selectedText)
+        if let everything = conversationSelection?.selectedText {
+            TranscriptLink.copy(everything)
+        } else if let answerSelection {
+            TranscriptLink.copy(answerSelection.selectedText)
+        } else {
+            super.copy(sender)
+        }
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        // A newly hosted merge turn has measured text but can still show only its blue bubble.
+        // Ask AppKit to paint the text layer when the row enters the window.
+        needsDisplay = true
         HoverQuickLookController.shared.update(self)
+        // A legacy scroller appearing under wide code grew the block after layout, and the whole
+        // answer was laid out again for it. An overlay scroller takes no room.
+        if overlaysScroller, let scroll = enclosingScrollView, scroll.scrollerStyle != .overlay {
+            scroll.scrollerStyle = .overlay
+        }
     }
 
     func quickLookURL(at point: NSPoint) -> URL? {
@@ -479,16 +654,42 @@ final class LinkTextView: NSTextView, HoverQuickLookSource {
         return actions.previewSource(url)
     }
 
+    /// One answer this run has given: its size, and where its ink sat in a bubble at that width.
     struct Measurement {
-        var proposedWidth: Double?
-        var layoutWidth: CGFloat
-        var alignsBubbleInk: Bool
         var size: CGSize
+        var bubbleInkOffset: CGFloat
     }
 
-    /// SwiftUI asks a representable for the same proposal several times in one layout pass.
-    /// TextKit's layout and widest-line scan only need to run again when its text or width moves.
-    var lastMeasurement: Measurement?
+    /// SwiftUI asks a representable the same questions several times in one layout pass, at
+    /// several widths. TextKit's layout and widest-line scan only need to run again when the text
+    /// changes or a width is asked that has not been asked before. `apply` is the only place the
+    /// text storage is written, and it clears these; anything that ever edits the storage in place
+    /// has to clear them too.
+    var measurements = TranscriptTextMeasureCache<Measurement>()
+
+    /// Answers about the latest streamed rendering, for the fresh copy the table hosts to measure
+    /// the live row after the drawn row has answered. That copy otherwise typeset the whole answer
+    /// again: 721 of the 809 layout samples left in a 400 delta stream.
+    private static var liveAnswers: (text: NSAttributedString, measurements: TranscriptTextMeasureCache<Measurement>)?
+
+    func measurement(for key: TranscriptTextMeasureCache<Measurement>.Key) -> Measurement? {
+        if let known = measurements.value(for: key) { return known }
+        guard growsAtEnd, var shared = Self.liveAnswers, shared.text === appliedText,
+              let known = shared.measurements.value(for: key) else { return nil }
+        measurements.store(known, for: key)
+        return known
+    }
+
+    func remember(_ measurement: Measurement, for key: TranscriptTextMeasureCache<Measurement>.Key) {
+        measurements.store(measurement, for: key)
+        guard growsAtEnd else { return }
+        if Self.liveAnswers?.text !== appliedText {
+            Self.liveAnswers = (appliedText, TranscriptTextMeasureCache())
+        }
+        Self.liveAnswers?.measurements.store(measurement, for: key)
+    }
+    /// The last answer handed to SwiftUI, for correcting a wider layout before drawing a bubble.
+    var lastReportedMeasurement: (size: CGSize, alignsBubbleInk: Bool)?
     var bubbleAlignmentWidth: CGFloat?
     var bubbleInkOffset: CGFloat = 0 {
         didSet {
@@ -552,15 +753,17 @@ final class LinkTextView: NSTextView, HoverQuickLookSource {
         ))
     }
 
+    /// Not `super`: `NSTextView` only set the cursor this sets below, then passed the move up the
+    /// responder chain to the hosting views, which already get it from their own tracking areas.
+    /// That second round of SwiftUI hover took 226 ms of main thread in a two minute trace.
     override func mouseMoved(with event: NSEvent) {
-        super.mouseMoved(with: event)
         let point = convert(event.locationInWindow, from: nil)
         let link = linkRange(at: point)
         let chip = fileChip(at: point)
         hover(link)
-        // After `super`, and on every move rather than only on the way in. A link is a range
-        // inside a run and not a view of its own, so crossing from prose onto it moves the pointer
-        // without leaving any tracking area: nothing else would ask again.
+        // On every move rather than only on the way in. A link is a range inside a run and not a
+        // view of its own, so crossing from prose onto it moves the pointer without leaving any
+        // tracking area: nothing else would ask again.
         pointer(link: link != nil, chip: chip).set()
         hoverChip(chip)
     }
@@ -595,15 +798,16 @@ final class LinkTextView: NSTextView, HoverQuickLookSource {
     /// short line reports the last character on it, so without the bounds test a click in the
     /// white space beside a one-line turn would open its file.
     override func mouseDown(with event: NSEvent) {
+        conversationSelection?.cancel()
         guard let chip = fileChip(at: convert(event.locationInWindow, from: nil)),
               let path = chip.subject.path
         else {
-            if let answerSelection {
+            if answerSelection != nil || conversationSelection != nil {
                 let point = convert(event.locationInWindow, from: nil)
                 let url = link(at: point)
                 let dragged = trackAnswerSelection(with: event, selection: answerSelection)
-                if !dragged, event.clickCount == 1, !event.modifierFlags.contains(.shift), let url {
-                    actions.open(url, .externalBrowser)
+                if !dragged, event.clickCount == 1, !event.modifierFlags.contains(.shift) {
+                    if let url { actions.open(url, .externalBrowser) } else { onPlainClick?() }
                 }
                 return
             }
@@ -716,6 +920,10 @@ final class LinkTextView: NSTextView, HoverQuickLookSource {
         guard type == .string, let storage = textStorage else {
             return super.writeSelection(to: pasteboard, type: type)
         }
+        if let everything = conversationSelection?.selectedText {
+            pasteboard.setString(everything, forType: .string)
+            return true
+        }
         if let answerSelection {
             pasteboard.setString(answerSelection.selectedText, forType: .string)
             return true
@@ -757,11 +965,17 @@ final class LinkTextView: NSTextView, HoverQuickLookSource {
         for offered in actions.items(url) {
             menu.addItem(item(offered.title, url: url, target: offered.target))
         }
-        if let file = actions.previewSource(url), QuickLookTarget.url(for: file.path) != nil {
-            let preview = NSMenuItem(title: "Quick Look", action: #selector(previewSource(_:)), keyEquivalent: "")
-            preview.target = self
-            preview.represent(file)
-            menu.addItem(preview)
+        if let file = actions.previewSource(url) {
+            if QuickLookTarget.url(for: file.path) != nil {
+                let preview = NSMenuItem(title: "Quick Look", action: #selector(previewSource(_:)), keyEquivalent: "")
+                preview.target = self
+                preview.represent(file)
+                menu.addItem(preview)
+            }
+            let reveal = NSMenuItem(title: "Show in Finder", action: #selector(showSourceInFinder(_:)), keyEquivalent: "")
+            reveal.target = self
+            reveal.represent(file)
+            menu.addItem(reveal)
         }
         menu.addItem(.separator())
         let copy = NSMenuItem(title: "Copy Link", action: #selector(copyLink(_:)), keyEquivalent: "")
@@ -769,6 +983,16 @@ final class LinkTextView: NSTextView, HoverQuickLookSource {
         copy.represent(url)
         menu.addItem(copy)
         return menu
+    }
+
+    override func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        // NSTextView disables actions it does not recognise, even when a custom menu item names
+        // this view as its target. The link is attached to the item when the menu is built.
+        if menuItem.action == #selector(copyLink(_:))
+            || menuItem.action == #selector(showSourceInFinder(_:)) {
+            return menuItem.represented(URL.self) != nil
+        }
+        return super.validateMenuItem(menuItem)
     }
 
     private func item(_ title: String, url: URL, target: TranscriptLinkTarget) -> NSMenuItem {
@@ -795,6 +1019,11 @@ final class LinkTextView: NSTextView, HoverQuickLookSource {
     @objc private func previewSource(_ sender: NSMenuItem) {
         guard let url = sender.represented(URL.self) else { return }
         HoverQuickLookController.shared.show(url, in: window)
+    }
+
+    @objc private func showSourceInFinder(_ sender: NSMenuItem) {
+        guard let url = sender.represented(URL.self) else { return }
+        Reveal.inFinder(url.path)
     }
 
     @objc private func copyLink(_ sender: NSMenuItem) {

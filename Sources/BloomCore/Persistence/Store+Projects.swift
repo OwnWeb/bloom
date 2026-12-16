@@ -150,9 +150,9 @@ extension Store {
             INSERT INTO workspaces (
                 id, repo_id, name, branch, path, base_branch, state, setup_state, setup_log,
                 sort_order, created_at, last_activity_at, archived_at,
-                additions, deletions, changed_files, unread, pinned, colour,
-                parent_workspace_id, spawn_tool_use_id, port, pull_request_number
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                additions, deletions, changed_files, unread, pinned, on_hold, on_hold_at, colour,
+                parent_workspace_id, spawn_tool_use_id, port, pull_request_number, kind
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 branch = excluded.branch,
@@ -169,6 +169,8 @@ extension Store {
                 changed_files = excluded.changed_files,
                 unread = excluded.unread,
                 pinned = excluded.pinned,
+                on_hold = excluded.on_hold,
+                on_hold_at = excluded.on_hold_at,
                 colour = excluded.colour,
                 parent_workspace_id = excluded.parent_workspace_id,
                 spawn_tool_use_id = excluded.spawn_tool_use_id,
@@ -186,11 +188,16 @@ extension Store {
                 .int(Int64(workspace.additions)), .int(Int64(workspace.deletions)),
                 .int(Int64(workspace.changedFiles)),
                 .int(workspace.unread ? 1 : 0), .int(workspace.pinned ? 1 : 0),
+                .int(workspace.onHold ? 1 : 0),
+                workspace.onHoldAt.map { .double($0.timeIntervalSince1970) } ?? .null,
                 workspace.colour.map { .text($0) } ?? .null,
                 workspace.origin.parentWorkspaceID.map { .text($0) } ?? .null,
                 workspace.origin.spawnToolUseID.map { .text($0) } ?? .null,
                 .int(Int64(workspace.port)),
                 workspace.pullRequestNumber.map { .int(Int64($0)) } ?? .null,
+                // Insert only: the `ON CONFLICT` list leaves it out, so a row keeps the kind it
+                // was made with whatever value is handed back. See `Workspace.kind`.
+                .text(workspace.kind.rawValue),
             ]
         )
         return workspace
@@ -234,8 +241,10 @@ extension Store {
         _ change: @Sendable (inout Workspace) -> Void
     ) throws -> Workspace? {
         guard var row = try workspace(id: workspaceID) else { return nil }
+        let wasOnHold = row.onHold
         change(&row)
         row.id = workspaceID
+        row.onHoldAt = WorkspaceOnHoldMark.heldAt(wasOnHold: wasOnHold, isOnHold: row.onHold, stamp: row.onHoldAt)
         return try upsert(row)
     }
 
@@ -269,6 +278,15 @@ extension Store {
         try db.run("DELETE FROM workspaces WHERE id = ?", [.text(id)])
     }
 
+    /// Message count and payload bytes per workspace. See `archivedFootprints` for the index it
+    /// has to stay answerable from.
+    static let transcriptSizesSQL = """
+        SELECT s.workspace_id AS wid, COUNT(m.id) AS n,
+               COALESCE(SUM(LENGTH(m.payload)), 0) AS bytes
+        FROM messages m JOIN sessions s ON s.id = m.session_id
+        GROUP BY s.workspace_id
+        """
+
     /// Every archived workspace, with what it still holds measured out of the database.
     ///
     /// Six aggregates rather than one join. A workspace with three chats and eight thousand
@@ -277,10 +295,11 @@ extension Store {
     /// multiplied by a transcript. Each query here groups on its own table and the results are
     /// merged in Swift, so a workspace with no messages, no comments and no note is still a row.
     ///
-    /// `LENGTH()` on a blob column costs nothing: SQLite reads the size out of the record header
-    /// and never touches the overflow pages the payload actually lives on. That is what makes
-    /// measuring a 500 MB transcript table cheap enough to do every time the screen opens, rather
-    /// than a number cached somewhere and quietly wrong.
+    /// The message sizes come from `messages_session_size`, which holds `length(payload)`, so the
+    /// sum never reads the table. Reading it is not cheap even though `LENGTH()` skips overflow
+    /// pages: every row still has to be visited, and on a 5.4 GB database that was seconds of
+    /// this actor answering nothing. Keep the expression here identical to the index's, or
+    /// SQLite stops using it.
     public func archivedFootprints() throws -> [ArchivedWorkspaceFootprint] {
         let rows = try db.query("""
             SELECT w.*, r.name AS repo_name
@@ -296,12 +315,7 @@ extension Store {
         }
 
         var messages: [String: (count: Int, bytes: Int)] = [:]
-        for row in try db.query("""
-            SELECT s.workspace_id AS wid, COUNT(m.id) AS n,
-                   COALESCE(SUM(LENGTH(m.payload)), 0) AS bytes
-            FROM messages m JOIN sessions s ON s.id = m.session_id
-            GROUP BY s.workspace_id
-            """) {
+        for row in try db.query(Self.transcriptSizesSQL) {
             messages[row.string("wid") ?? ""] = (Int(row.int("n") ?? 0), Int(row.int("bytes") ?? 0))
         }
 
@@ -473,12 +487,23 @@ extension Store {
     /// A filesystem refresh owns only the branch. A rename, restore or archive that landed while
     /// git was running wins over this older observation. An unchanged answer writes nothing, so
     /// the background poll does not wake every workspace observer on an idle checkout.
+    ///
+    /// A project checkout writes its base with it, and the two refusals that protect a worktree's
+    /// base and default branch do not apply to it. See `WorkspaceKind.followsHead`.
     public func updateCheckedOutBranch(_ branch: String, observed: Workspace) throws {
         guard observed.state == .active, branch != observed.branch,
               branch != "HEAD", Git.isValidBranchName(branch),
               let current = try workspace(id: observed.id),
               current.state == .active, current.path == observed.path,
-              current.branch == observed.branch, branch != current.baseBranch,
+              current.branch == observed.branch else { return }
+        if current.kind.followsHead {
+            try db.run(
+                "UPDATE workspaces SET branch = ?, base_branch = ? WHERE id = ?",
+                [.text(branch), .text(branch), .text(observed.id)]
+            )
+            return
+        }
+        guard branch != current.baseBranch,
               let project = try repo(id: current.repoID), branch != project.defaultBranch else { return }
         try db.run(
             "UPDATE workspaces SET branch = ? WHERE id = ?",
@@ -499,9 +524,10 @@ extension Store {
     /// seconds. The read and the write are both inside the actor with nothing suspending between
     /// them.
     ///
-    /// Clearing it is not here. That happens exactly once, in `continueOnNewBranch`, in the same
-    /// `update` that moves the branch, because the two are one change: the pull request stops
-    /// being this workspace's because the branch did.
+    /// Clearing it is not here. That happens in `continueOnNewBranch`, in the same `update` that
+    /// moves the branch, because the two are one change: the pull request stops being this
+    /// workspace's because the branch did. And in `clearPullRequestNumbers`, for a project that
+    /// moved forge.
     public func recordPullRequestNumber(_ number: Int, workspaceID: WorkspaceID) throws {
         guard number > 0 else { return }
         guard let current = try db.query(

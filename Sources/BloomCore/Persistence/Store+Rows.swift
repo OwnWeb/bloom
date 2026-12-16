@@ -39,13 +39,16 @@ extension Store {
             changedFiles: Int(row.int("changed_files") ?? 0),
             unread: row.bool("unread"),
             pinned: row.bool("pinned"),
+            onHold: row.bool("on_hold"),
+            onHoldAt: row.date("on_hold_at"),
             colour: row.string("colour"),
             origin: WorkspaceOrigin(
                 parentWorkspaceID: row.string("parent_workspace_id"),
                 spawnToolUseID: row.string("spawn_tool_use_id")
             ),
             port: Int(row.int("port") ?? 0),
-            pullRequestNumber: row.int("pull_request_number").map(Int.init)
+            pullRequestNumber: row.int("pull_request_number").map(Int.init),
+            kind: WorkspaceKind(rawValue: row.string("kind") ?? "") ?? .worktree
         )
     }
 
