@@ -1017,10 +1017,9 @@ final class AppModel {
 
     /// Every login of `kind` a chat could move to, as last read. See `AccountSwitch`.
     func accountReadings(for kind: AgentKind) -> AccountReadings {
-        let system = quotas.filter { $0.provider == kind }
-        return AccountReadings(
-            system: system,
-            isSystemSignedIn: accounts[kind] != nil || !system.isEmpty,
+        AccountReadings(
+            system: quotas.filter { $0.provider == kind },
+            systemAccount: accounts[kind],
             profiles: profileUsage.filter { $0.profile.kind == kind }
         )
     }

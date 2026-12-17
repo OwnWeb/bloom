@@ -15,6 +15,24 @@ public struct AccountReadings: Sendable, Hashable {
         self.isSystemSignedIn = isSystemSignedIn
         self.profiles = profiles
     }
+
+    /// `systemAccount` is the CLI's last answer, nil before the first one. A signed out CLI still
+    /// answers, with no plan and no window, so an answer alone proves nothing: the same rule as
+    /// `AgentQuotaSources.report(profiles:)`. `system` comes from the store and keeps its rows
+    /// until they reset, so only windows as recent as that answer count.
+    public init(system: [AgentQuota], systemAccount: AgentAccount?, profiles: [ProfileUsage]) {
+        let isSignedIn = if let systemAccount {
+            systemAccount.plan != nil || system.contains {
+                $0.observedAt.timeIntervalSince(systemAccount.observedAt) > -Self.storedDateTolerance
+            }
+        } else {
+            !system.isEmpty
+        }
+        self.init(system: system, isSystemSignedIn: isSignedIn, profiles: profiles)
+    }
+
+    /// A date read back from the store can differ from the one written by a rounding error.
+    private static let storedDateTolerance: TimeInterval = 1
 }
 
 /// An account a chat can move to, with the windows that decided it.

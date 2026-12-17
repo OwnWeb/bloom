@@ -5,36 +5,19 @@ import BloomCore
 /// copied to that login's home, the chat is bound to it, and the turn is picked up with
 /// `LimitResume.prompt`. The decisions are `AccountSwitch` and `ClaudeThreadCopy`, in the core.
 extension TranscriptModel {
-    /// Whether there is another login to offer at all. Read into the footer's content key, so a
-    /// menu that appears with the first profile reading after launch re-measures the row.
-    var hasAccountsToOffer: Bool {
-        AccountSwitch.isSupported(session.agentKind)
-            && app.profileUsage.contains { $0.profile.kind == session.agentKind }
-    }
-
     /// Whether the turn closing this chat can move to another login.
     func offersAccountSwitch(after result: AgentResult) -> Bool {
-        hasAccountsToOffer && workspace != nil && !usesInteractiveTerminal && LimitResume.isLimitHit(result)
-    }
-
-    /// Nil while the chat's own login is still being read.
-    func accountSwitchCandidates(hitWindow: String?) -> [AccountSwitchCandidate]? {
-        guard let quotaOwner else { return nil }
-        return AccountSwitch.candidates(
-            leaving: quotaOwner, kind: session.agentKind,
-            readings: app.accountReadings(for: session.agentKind), hitWindow: hitWindow
-        )
-    }
-
-    /// Fresh figures for the menu: the chat's login, then every account's usage.
-    func prepareAccountSwitch() async {
-        _ = await resolvedQuotaOwner()
-        await app.refreshQuotas(after: QuotaPollSchedule.onDemandFloor)
+        hasAccountsToOffer && workspace != nil && offersLimitResume(after: result)
     }
 
     func switchAccount(to candidate: AccountSwitchCandidate) async {
         guard await moveThread(to: candidate) else {
             // Whatever was sent meanwhile was held for the switch.
+            await drain()
+            return
+        }
+        // Anything said meanwhile replaces the continuation, as it does in `submit`.
+        guard pendingDeliveries.isEmpty else {
             await drain()
             return
         }
@@ -51,10 +34,10 @@ extension TranscriptModel {
     }
 
     private func moveThread(to candidate: AccountSwitchCandidate) async -> Bool {
-        guard let store = app.store, let threadID = session.agentSessionID, quotaOwner != nil,
+        guard let store = accountSwitchStore, let threadID = session.agentSessionID,
               !isSwitchingAccount else { return false }
         guard isIdleForAccountSwitch else {
-            refuseSwitch(to: candidate, because: "The chat is still busy. Try again once it has stopped.")
+            refuseSwitch(to: candidate, because: "The chat is still busy, or a message is still waiting to be sent.")
             return false
         }
         isSwitchingAccount = true
@@ -64,7 +47,7 @@ extension TranscriptModel {
         limitResumeWatch.cancel()
         // The old process must be gone before the copy, or it could write to the old thread after.
         guard await releaseProviderStoppingCommands() else {
-            refuseSwitch(to: candidate, because: "The agent is still working.", resuming: paused)
+            refuseSwitch(to: candidate, because: "The agent has not stopped yet. Try again in a moment.", resuming: paused)
             return false
         }
         do {
@@ -97,6 +80,6 @@ extension TranscriptModel {
         to candidate: AccountSwitchCandidate, because reason: String, resuming paused: LimitResume? = nil
     ) {
         if let paused { continueAfterLimitResets(hitAt: paused.hitAt, notBefore: paused.notBefore) }
-        app.alert = BloomAlert(title: "Could not continue on \(candidate.name)", message: reason)
+        showAccountSwitchAlert(reason, account: candidate.name)
     }
 }

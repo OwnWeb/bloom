@@ -139,6 +139,8 @@ final class TranscriptModel {
     /// Where this chat's agent runs: its worktree, or the directory retained by its Ask tab.
     /// New Ask conversations use the folder chosen in Settings, with Bloom's own folder as fallback.
     let cwd: String
+    /// Not private on this fork only: `TranscriptModel+ShellCommands.swift` raises alerts and
+    /// notices through it, and the `!` commands are not going upstream.
     unowned let app: AppModel
     /// Where this conversation's file paths point, and which workspace a file chip opens into.
     /// One value rather than the whole workspace, because those two fields are all a row has ever
@@ -440,7 +442,7 @@ final class TranscriptModel {
     /// The login this chat's turns run on, for routing what they report about allowances. `nil`
     /// until known: set when a runner is made, or looked up when a report or a resume needs it.
     /// Observed, so the account switch menu learns it.
-    private(set) var quotaOwner: QuotaOwner?
+    private var quotaOwner: QuotaOwner?
     @ObservationIgnored private var idleEvictionTask: Task<Void, Never>?
 
     func codexSubagentTranscript(for id: SubagentID) async -> SubagentTranscript? {
@@ -1018,12 +1020,7 @@ final class TranscriptModel {
         await app.recordQuotas(AgentQuotaAdapters.quotas(fromRateLimitEvent: raw), owner: owner)
     }
 
-    /// After the chat's thread has moved to another login. See `TranscriptModel+AccountSwitch`.
-    func moveQuotaOwner(to profile: AgentAccountProfile?) {
-        quotaOwner = QuotaOwner(profile)
-    }
-
-    func resolvedQuotaOwner() async -> QuotaOwner? {
+    private func resolvedQuotaOwner() async -> QuotaOwner? {
         if let quotaOwner { return quotaOwner }
         guard let store else { return nil }
         // Not `try?`: it would flatten the `nil` that means the system login into a failure.
@@ -1782,6 +1779,76 @@ final class TranscriptModel {
         await load()
     }
 
+    // MARK: Account switch hooks
+
+    /// What `TranscriptModel+AccountSwitch.swift` needs from this file's private state, and no more.
+
+    /// The store, for the switch's reads and its binding.
+    var accountSwitchStore: Store? { store }
+
+    /// Whether there is another login to offer at all. Read into the footer's content key, so a
+    /// menu that appears with the first profile reading after launch re-measures the row. Reads
+    /// the profiles only, so the list does not follow the system login's figures as well.
+    var hasAccountsToOffer: Bool {
+        AccountSwitch.isSupported(session.agentKind)
+            && app.profileUsage.contains { $0.profile.kind == session.agentKind }
+    }
+
+    /// Nil while the chat's own login is still being read.
+    func accountSwitchCandidates(hitWindow: String?) -> [AccountSwitchCandidate]? {
+        guard let quotaOwner else { return nil }
+        return AccountSwitch.candidates(
+            leaving: quotaOwner, kind: session.agentKind,
+            readings: app.accountReadings(for: session.agentKind), hitWindow: hitWindow
+        )
+    }
+
+    /// Fresh figures for the menu: the chat's login, then every account's usage.
+    func prepareAccountSwitch() async {
+        _ = await resolvedQuotaOwner()
+        await app.refreshQuotas(after: QuotaPollSchedule.onDemandFloor)
+    }
+
+    /// `releaseIdleProvider`, except that backgrounded commands do not keep the process: they are
+    /// in its process group and go with it. For a chat moving to another login, where the old
+    /// process cannot outlive the thread copy and a polling script left running would otherwise
+    /// refuse the switch for as long as it polls. A running agent, a turn or a message still
+    /// keeps it. True once the process has exited, not merely been told to: Claude Code still
+    /// writes to its transcript after the signal.
+    func releaseProviderStoppingCommands() async -> Bool {
+        guard let leaving = runner else { return true }
+        await releaseIdleProvider()
+        if let current = runner {
+            guard current === leaving, !isRunning, !isAwaitingPermission, sending == nil,
+                  pendingDeliveries.isEmpty, !subagents.isWorking else { return false }
+            current.terminateNow()
+            forgetRunner()
+            subagents.agentExited()
+        }
+        return await hasExited(leaving)
+    }
+
+    /// `mayStillEndTurn` rather than `isProcessAlive`, which goes false as soon as the stop is asked.
+    private func hasExited(_ leaving: any SessionRunner) async -> Bool {
+        // A cap on a process that never goes, not a measurement: the runner kills it after three seconds.
+        let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while await leaving.mayStillEndTurn {
+            guard ContinuousClock.now < deadline else { return false }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        return true
+    }
+
+    /// After the chat's thread has moved to another login.
+    func moveQuotaOwner(to profile: AgentAccountProfile?) {
+        quotaOwner = QuotaOwner(profile)
+    }
+
+    /// Says why a switch did not happen, in the window's own alert.
+    func showAccountSwitchAlert(_ message: String, account name: String) {
+        app.alert = BloomAlert(title: "Could not continue on \(name)", message: message)
+    }
+
     private var isWorkspaceArchiving: Bool {
         workspace.map { app.isArchiving($0.id) } ?? false
     }
@@ -1849,6 +1916,7 @@ final class TranscriptModel {
         return runner
     }
 
+    /// Not private on this fork only, for the same reason as `app`.
     var usesInteractiveTerminal: Bool {
         guard let workspaceID = session.workspaceID else { return false }
         CenterTabStore.shared.load(workspaceID: workspaceID)
@@ -1921,26 +1989,8 @@ final class TranscriptModel {
 
     /// Lets the agent process go now, for a chat put on hold. The same guards as the idle policy,
     /// so a turn, a queued message or background work keeps it; the next message resumes it.
-    /// True when no agent process is left.
-    @discardableResult
-    func releaseIdleProvider() async -> Bool {
+    func releaseIdleProvider() async {
         await evictProvider(idleFor: .zero)
-        return runner == nil
-    }
-
-    /// `releaseIdleProvider`, except that backgrounded commands do not keep the process: they are
-    /// in its process group and go with it. For a chat moving to another login, where the old
-    /// process cannot outlive the thread copy and a polling script left running would otherwise
-    /// refuse the switch for as long as it polls. A running agent, a turn or a message still
-    /// keeps it. True when no agent process is left.
-    func releaseProviderStoppingCommands() async -> Bool {
-        if await releaseIdleProvider() { return true }
-        guard let current = runner, !isRunning, !isAwaitingPermission, sending == nil,
-              pendingDeliveries.isEmpty, !subagents.isWorking else { return false }
-        current.terminateNow()
-        forgetRunner()
-        subagents.agentExited()
-        return true
     }
 
     private func evictProvider(idleFor duration: Duration) async {

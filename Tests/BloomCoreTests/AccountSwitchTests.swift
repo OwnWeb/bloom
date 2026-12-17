@@ -58,6 +58,33 @@ struct AccountSwitchTests {
         #expect(fromDefault.map(\.isSpent) == [true])
     }
 
+    /// What claude 2.1.351 answers under an empty config directory.
+    @Test func aSignedOutDefaultLoginIsNotOffered() throws {
+        let answer = Data(#"{"session":{"total_cost_usd":0},"subscription_type":null,"rate_limits":null}"#.utf8)
+        let signedOut = try #require(AgentAccountReader.account(from: answer, at: now))
+        let staleWindow = AgentQuota(
+            provider: .claudeCode, window: .named("seven_day"), measure: .fraction(0.2),
+            resetsAt: later, observedAt: now.addingTimeInterval(-600)
+        )
+
+        let neverSignedIn = AccountReadings(system: [], systemAccount: signedOut, profiles: [])
+        let signedOutSince = AccountReadings(system: [staleWindow], systemAccount: signedOut, profiles: [])
+
+        #expect(!neverSignedIn.isSystemSignedIn)
+        #expect(!signedOutSince.isSystemSignedIn)
+    }
+
+    @Test func aDefaultLoginWithAPlanOrAFreshWindowIsSignedIn() {
+        let withPlan = AgentAccount(provider: .claudeCode, plan: "Max", observedAt: now)
+        let withoutPlan = AgentAccount(provider: .claudeCode, observedAt: now)
+        let reported = [window("five_hour", 0.2)]
+
+        #expect(AccountReadings(system: [], systemAccount: withPlan, profiles: []).isSystemSignedIn)
+        #expect(AccountReadings(system: reported, systemAccount: withoutPlan, profiles: []).isSystemSignedIn)
+        #expect(AccountReadings(system: reported, systemAccount: nil, profiles: []).isSystemSignedIn)
+        #expect(!AccountReadings(system: [], systemAccount: nil, profiles: []).isSystemSignedIn)
+    }
+
     @Test func aSpentModelWeekOnlyCountsWhenItIsTheOneHit() {
         let opusSpent = usage("opus spent", [window("five_hour", 0.1), window("seven_day_opus", 1)])
         let readings = AccountReadings(system: [], isSystemSignedIn: false, profiles: [opusSpent])
