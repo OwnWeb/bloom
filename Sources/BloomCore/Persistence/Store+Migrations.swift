@@ -1123,6 +1123,36 @@ extension Store {
             CREATE UNIQUE INDEX IF NOT EXISTS workspace_references_key
                 ON workspace_references(workspace_id, dedup_key);
             """),
+
+            // The next two repeat columns the table above already creates. They stay because
+            // databases are stamped 43 by builds that had them as steps, and a shorter list
+            // refuses to open those. Append upstream's new steps after them, never before.
+
+            // A removed reference is kept until restored or pruned. Guarded: `ADD COLUMN` has no
+            // `IF NOT EXISTS`, and the store's tests replay migrations.
+            { db in
+                let names = Set(
+                    try db.query("PRAGMA table_info(workspace_references);").compactMap { $0.string("name") }
+                )
+                if !names.contains("removed_at") {
+                    try db.execute("ALTER TABLE workspace_references ADD COLUMN removed_at REAL;")
+                }
+                if !names.contains("removed_by") {
+                    try db.execute("ALTER TABLE workspace_references ADD COLUMN removed_by TEXT;")
+                }
+            },
+
+            // The owner's order for the band. Zero for existing rows, which then keep kind order.
+            { db in
+                let names = Set(
+                    try db.query("PRAGMA table_info(workspace_references);").compactMap { $0.string("name") }
+                )
+                if !names.contains("sort_order") {
+                    try db.execute(
+                        "ALTER TABLE workspace_references ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0;"
+                    )
+                }
+            },
         ]
 
         let current = Int(try db.readUserVersion())

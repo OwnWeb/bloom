@@ -31,6 +31,17 @@ struct AuditPersistenceTests {
         #expect(try raw.query("SELECT name FROM sqlite_master WHERE type = 'table'").isEmpty)
     }
 
+    /// Installed builds stamped real databases 43, so a list that shrinks below it locks them out.
+    @Test func aDatabaseStampedByAnEarlierBuildStillOpens() throws {
+        let highestStampedVersion: Int32 = 43
+        let path = TestScratch.unique("stamped.sqlite")
+        _ = try Store(path: path)
+        let raw = try SQLiteDatabase(path: path)
+        #expect(try raw.readUserVersion() >= highestStampedVersion)
+        try raw.setUserVersion(highestStampedVersion)
+        _ = try Store(path: path)
+    }
+
     @Test func aDeliveryHasOnlyOneClaimantAndDiscardWinsBeforeClaim() async throws {
         let store = try makeTestStore("claim")
         let session = try await store.upsert(AskConversation.newSession())
