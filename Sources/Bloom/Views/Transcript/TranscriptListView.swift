@@ -1379,11 +1379,10 @@ struct TranscriptListView: View {
             controller.arrived()
             let shown = controller.geometry
             let holdsEnd = controller.holdsEnd
-            let travelling = controller.isTravelling
             Log.transcript.notice("""
                 revealed \(transcript.session.id.rawValue, privacy: .public) at \(shown.offset, privacy: .public) of \
                 \(shown.contentHeight, privacy: .public)pt, viewport \(shown.viewportHeight, privacy: .public)pt, \
-                holding the end: \(holdsEnd, privacy: .public), travelling: \(travelling, privacy: .public)
+                holding the end: \(holdsEnd, privacy: .public)
                 """)
             SwitchTrace.mark("transcript.revealed", workspace: transcript.workspace?.id)
             SwitchTrace.markOnScreen("transcript.revealed", workspace: transcript.workspace?.id)

@@ -96,7 +96,7 @@ final class TranscriptTableController {
     func goToEnd() { coordinator?.goToEnd() }
 
     /// Makes the place wherever the view stands now, without moving anything.
-    func releaseEnd(_ caller: String = #function) { coordinator?.releaseEnd(caller) }
+    func releaseEnd() { coordinator?.releaseEnd() }
 
     /// Whether the reader's place is the end. Read by the pane when it writes down where the reader
     /// was: the end is where somebody is, even on the frames a height correction has left the view
@@ -1486,11 +1486,9 @@ struct TranscriptTable: NSViewRepresentable {
         }
 
         /// The place becomes wherever the view stands, which is the end again if it is there.
-        func releaseEnd(_ caller: String = #function) {
+        func releaseEnd() {
             guard holdsEnd, let standing = readPlace(), standing != .end else { return }
             place.apply(.navigated(standing))
-            let session = shownSession?.rawValue ?? "-"
-            Log.transcript.notice("end released in \(session, privacy: .public) by \(caller, privacy: .public)")
         }
 
         private func putEnd() {
