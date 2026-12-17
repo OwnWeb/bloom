@@ -76,6 +76,7 @@ private final class ScrollLabRun: NSObject {
     private var captures: [String: [[Double]]] = [:]
     private var appending: Task<Void, Never>?
     private var streaming: Task<Int, Never>?
+    private var clickedRow: Int?
 
     override init() {
         let arguments = CommandLine.arguments
@@ -272,6 +273,8 @@ private final class ScrollLabRun: NSObject {
             appending = nil
         case "stream": result = await startStreaming(step)
         case "streamStop": result = await stopStreaming()
+        case "streamEnd": result = await endStreaming(step)
+        case "click": result = await click(step)
         default: result = ["error": "unknown step \(kind)"]
         }
         resolveScrollView()
@@ -710,7 +713,7 @@ private final class ScrollLabRun: NSObject {
         // At the scale a Retina reader sees. At 1x a text view 0.06 pt from where it was rounds to
         // another row of pixels, and a page back exactly where it was read as having moved.
         guard let current = signature(scale: 2) else { return ["error": "no capture"] }
-        var result: [String: Any] = ["blank": blankRuns(current)]
+        var result: [String: Any] = ["blank": blankRuns(current), "rows": rowStretches(current)]
         if let label = step["label"] as? String { captures[label] = current }
         if let path = step["windowPng"] as? String, let layer = window?.contentView?.layer,
            let size = window?.contentView?.bounds.size,
@@ -779,6 +782,17 @@ private final class ScrollLabRun: NSObject {
         // real answer's finished paragraphs are served from.
         let paragraphEvery = milliseconds(step["paragraphEvery"], or: 0)
         streaming?.cancel()
+        if let text = step["text"] as? String {
+            let pieces = Self.pieces(of: text, length: word.count)
+            streaming = Task { @MainActor in
+                for piece in pieces where !Task.isCancelled {
+                    await transcript.acceptForProbe(.streamDelta(.text(piece)))
+                    try? await Task.sleep(for: .milliseconds(interval))
+                }
+                return pieces.count
+            }
+            return ["intervalMs": interval, "chunk": word.count, "characters": text.count]
+        }
         streaming = Task { @MainActor in
             var sent = 0
             while !Task.isCancelled {
@@ -799,6 +813,104 @@ private final class ScrollLabRun: NSObject {
         streaming = nil
         let tail = app?.selectedModel?.activeTranscript?.streamingText.count ?? -1
         return ["deltas": sent, "tailCharacters": tail]
+    }
+
+    private static func pieces(of text: String, length: Int) -> [String] {
+        var pieces: [String] = []
+        var rest = Substring(text)
+        while !rest.isEmpty {
+            pieces.append(String(rest.prefix(length)))
+            rest = rest.dropFirst(length)
+        }
+        return pieces
+    }
+
+    /// The streamed answer stored and announced as a runner does, so its saved row takes over from
+    /// the tail, then the turn's result right behind it: that row changes the answer's own key, so
+    /// the answer is built and measured a second time while it still counts as arriving.
+    private func endStreaming(_ step: [String: Any]) async -> [String: Any] {
+        guard let transcript = app?.selectedModel?.activeTranscript, let store = app?.store,
+              let session = step["session"] as? String, let text = step["text"] as? String,
+              let payload = step["payload"] as? String, let result = step["resultPayload"] as? String
+        else { return ["error": "no transcript"] }
+        let sent = await streaming?.value ?? 0
+        streaming = nil
+        let seq = milliseconds(step["startSeq"], or: 4_000_000)
+        _ = try? await store.append(Message(
+            sessionID: SessionID(session), seq: seq, kind: .assistantText, payload: Data(payload.utf8), refID: nil
+        ))
+        await transcript.acceptForProbe(.assistantText(AgentTextBlock(text: text)))
+        try? await Task.sleep(for: .milliseconds(milliseconds(step["resultMs"], or: 50)))
+        _ = try? await store.append(Message(
+            sessionID: SessionID(session), seq: seq + 1, kind: .result, payload: Data(result.utf8), refID: nil
+        ))
+        // Reads the stored rows at once, as the result's own event does, without ending a turn that
+        // no runner here began.
+        await transcript.acceptForProbe(.thinking(AgentTextBlock(text: "")))
+        return ["deltas": sent, "tailCharacters": transcript.streamingText.count]
+    }
+
+    // MARK: - Clicking a disclosure
+
+    /// A fold's line and a tool's header are one line tall. Taller rows hold text or controls.
+    private static let disclosureHeights: ClosedRange<CGFloat> = 14...40
+    private static let clickAttempts = 8
+    private static let clickSampleMs = 8
+    private static let clickSamples = 120
+    private static let clickAnswerSamples = 40
+
+    /// A click on a disclosure, handed to this window alone: nothing is posted to the system, so
+    /// the pointer stays where its owner left it. The line is found by what it does, the first one
+    /// tall row whose click changes the document, since the revisions compared name their rows
+    /// differently. `again` clicks the line of the step before.
+    private func click(_ step: [String: Any]) async -> [String: Any] {
+        resolveScrollView()
+        guard let scroll, let table = scroll.documentView as? NSTableView else { return ["error": "no table"] }
+        let again = step["again"] as? Bool ?? false
+        let candidates = again ? [clickedRow].compactMap { $0 } : disclosures(in: table, scroll: scroll)
+        for (attempt, row) in candidates.prefix(Self.clickAttempts).enumerated() where row < table.numberOfRows {
+            func top() -> Double { Double(table.rect(ofRow: row).minY - scroll.contentView.bounds.origin.y) }
+            let before = (top: top(), rows: table.numberOfRows, document: Double(table.frame.height))
+            press(row: row, in: table)
+            var tops: [[Double]] = []
+            for sample in 0..<Self.clickSamples {
+                try? await Task.sleep(for: .milliseconds(Self.clickSampleMs))
+                tops.append([now(), top()])
+                let changed = table.numberOfRows != before.rows || abs(Double(table.frame.height) - before.document) > 0.5
+                if sample == Self.clickAnswerSamples, !changed { break }
+            }
+            let grew = Double(table.frame.height) - before.document
+            guard again || abs(grew) > 0.5 || table.numberOfRows != before.rows else { continue }
+            clickedRow = row
+            return ["row": row, "attempts": attempt + 1, "topBefore": before.top, "topAfter": top(), "tops": tops,
+                    "rowsAdded": table.numberOfRows - before.rows, "documentGrew": grew]
+        }
+        return ["row": -1, "attempts": candidates.count]
+    }
+
+    private func disclosures(in table: NSTableView, scroll: NSScrollView) -> [Int] {
+        let visible = scroll.contentView.bounds
+        let range = table.rows(in: visible)
+        return (range.location..<(range.location + range.length)).filter { row in
+            let rect = table.rect(ofRow: row)
+            guard Self.disclosureHeights.contains(rect.height), visible.contains(CGPoint(x: visible.midX, y: rect.midY)),
+                  let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false) else { return false }
+            return Self.textViews(in: cell).isEmpty
+        }.sorted { abs(table.rect(ofRow: $0).midY - visible.midY) < abs(table.rect(ofRow: $1).midY - visible.midY) }
+    }
+
+    private func press(row: Int, in table: NSTableView) {
+        guard let window else { return }
+        let rect = table.rect(ofRow: row)
+        let point = table.convert(CGPoint(x: rect.midX, y: rect.midY), to: nil)
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            guard let event = NSEvent.mouseEvent(
+                with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1,
+                pressure: type == .leftMouseDown ? 1 : 0
+            ) else { return }
+            window.sendEvent(event)
+        }
     }
 
     private static func liveRows(_ count: Int) -> [(MessageKind, String, String?)] {
@@ -925,6 +1037,31 @@ private final class ScrollLabRun: NSObject {
         }
         return ["longest": longest, "bottom": current, "top": seenContent ? top : rows.count,
                 "content": seenContent, "height": rows.count]
+    }
+
+    private static let sameLine = 0.002
+
+    /// For each row on screen, its height and the longest stretch of identical lines inside it and
+    /// at its foot, in points: `blankRuns` sees only the page's own background, and a fence or a
+    /// table drawn taller than its text is blank in a colour of its own.
+    private func rowStretches(_ lines: [[Double]]) -> [[String: Double]] {
+        guard let scroll, let table = scroll.documentView as? NSTableView else { return [] }
+        let visible = scroll.contentView.bounds
+        let range = table.rows(in: visible)
+        return (range.location..<(range.location + range.length)).compactMap { row in
+            let rect = table.rect(ofRow: row)
+            let top = max(0, Int((rect.minY - visible.minY).rounded(.up)))
+            let bottom = min(lines.count, Int((rect.maxY - visible.minY).rounded(.down)))
+            guard bottom > top else { return nil }
+            var longest = 1, current = 1
+            for line in (top + 1)..<max(top + 1, bottom) {
+                let same = zip(lines[line], lines[line - 1]).allSatisfy { abs($0 - $1) < Self.sameLine }
+                current = same ? current + 1 : 1
+                longest = max(longest, current)
+            }
+            return ["row": Double(row), "height": Double(rect.height), "stretch": Double(longest),
+                    "foot": rect.maxY <= visible.maxY ? Double(current) : -1]
+        }
     }
 
     /// Whether the given words are on screen, read by Vision from a render of the visible rows.

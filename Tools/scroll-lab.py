@@ -331,6 +331,49 @@ def corpus_collee(c):
     c.close()
 
 
+def long_table(c):
+    """Cells of one word beside cells of a sentence, so every row is as tall as its longest cell."""
+    rows = ["| " + " | ".join([c.words(1), c.words(2), c.sentence(14), c.words(1)]) + " |" for _ in range(8)]
+    return "\n".join(["| " + " | ".join(c.words(1) for _ in range(4)) + " |", "|" + "---|" * 4] + rows)
+
+
+def wide_fence(c, lines=12):
+    return "```swift\n" + "\n".join(f"let {c.words(1)}{index} = " + " + ".join(c.words(28).split())
+                                    for index in range(lines)) + "\n```"
+
+
+def nested_list(c):
+    return "\n".join(f"- **{c.words(2)}**: {c.sentence(22)}\n  - {c.sentence(8)}\n  - {c.sentence(16)}" for _ in range(5))
+
+
+def quoted_letter(c):
+    """A draft quoted whole: short paragraphs and a list, whose rule takes any height it is offered."""
+    paragraphs = [f"**{c.words(2)}** {c.sentence(24)}" for _ in range(7)]
+    questions = "\n".join(f"{number}. {c.sentence(14)}" for number in (1, 2))
+    return "\n>\n".join("> " + part.replace("\n", "\n> ") for part in [*paragraphs, questions, c.sentence(3)])
+
+
+BLOCKS = {"tableaux": long_table, "clotures": wide_fence, "listes": nested_list, "citations": quoted_letter}
+
+
+def block_answer(c, block, repeats=1):
+    """An answer whose block stands between paragraphs, and ends it, where a gap under it shows."""
+    return "\n\n".join(part for _ in range(repeats) for part in (c.paragraph(2), block(c), c.paragraph(2), block(c)))
+
+
+def corpus_blocs(c, block, turns=14):
+    """One kind of Markdown block, in answers of one row and, every third turn, cut into parts."""
+    c.open()
+    for turn in range(turns):
+        if turn:
+            c.user(c.sentence())
+        c.assistant(block_answer(c, block, repeats=4 if turn % 3 == 2 else 1))
+        c.tool("Bash")
+        c.result()
+    c.user(c.sentence())
+    c.close()
+
+
 def corpus_neuve(c):
     """A conversation just started: the prompt and nothing else yet."""
     c.add("system", {"type": "system", "subtype": "init", "cwd": "/tmp/lab", "session_id": "lab",
@@ -359,6 +402,11 @@ CORPORA = {
     "fichiers": corpus_fichiers,
     "neuve": corpus_neuve,
     "collee": corpus_collee,
+    # After the others: a corpus is seeded by its position, and a new one before them would change
+    # the text every archived run was measured on.
+    **{name: (lambda c, block=block: corpus_blocs(c, block)) for name, block in BLOCKS.items()},
+    # Past `TranscriptLongAnswer.threshold` in one block, which is measured by its own cell only.
+    "cloturelongue": lambda c: corpus_blocs(c, lambda c: wide_fence(c, lines=130), turns=4),
 }
 
 
@@ -483,7 +531,7 @@ GESTURES = {
 CLIMBS = {"molette": ["texte", "sousagents"], "trackpad": LONG, "frenetique": ["markdown", "outils"]}
 ALL_SCENARIOS = ["arrivee", "bascule", "molette", "trackpad", "frenetique", "saut", "redimension", "direct", "fleuve",
                  "direct-longue", "retour", "derive", "onglet", "neuve", "largeur", "vivant", "repli", "flux",
-                 "flux-lecture", "clavier", "suivi", "sans-hauteur"]
+                 "flux-lecture", "clavier", "suivi", "sans-hauteur", "clic", "blocs"]
 # A window this short leaves the transcript no height once the composer and the tab strip are laid
 # out, which is what a pane picked before it has a height looks like.
 NO_TRANSCRIPT_HEIGHT = 180
@@ -745,6 +793,74 @@ def plan(manifest_path, output, size, scenarios):
             step("resize", f"{prefix}/unsquash", width=width, height=height)
             step("rest", f"{prefix}/rest-back", ms=1500)
             step("capture", f"{prefix}/return", compareTo=f"{prefix}/leave")
+    if "clic" in scenarios:
+        # A fold's line clicked open and shut: it has to stay under the pointer while its rows come
+        # and go below it, at the end, in the history, and while the agent writes. Its rows are
+        # numbered under those of `suivi`, which writes to the same chat after it: a chat reads only
+        # what comes after its last row.
+        live = corpora["outils"]
+        for where, fraction in (("fin", None), ("milieu", 0.5), ("direct", None)):
+            prefix = f"clic-{where}/outils"
+            visit("outils", f"{prefix}/select")
+            if fraction is None:
+                step("jump", f"{prefix}/to-end")
+            else:
+                place(f"{prefix}/place", fraction)
+            step("rest", f"{prefix}/rest-before", ms=1200)
+            if where == "direct":
+                # Found while nothing arrives, as rows landing change the document like a click does.
+                step("click", f"{prefix}/find")
+                step("click", f"{prefix}/find-close", again=True)
+                step("append", f"{prefix}/start", session=live["session"], startSeq=live["rows"] + 350000,
+                     intervalMs=350)
+            step("click", f"{prefix}/open", again=where == "direct")
+            step("rest", f"{prefix}/rest-open", ms=1200)
+            step("click", f"{prefix}/close", again=True)
+            step("rest", f"{prefix}/rest-close", ms=1200)
+            if where == "direct":
+                step("appendStop", f"{prefix}/stop")
+    if "blocs" in scenarios:
+        # The gap a reader reports under a table, a fence or a list: cold, scrolled to, come back
+        # to, streamed, and once the streamed answer has become a saved row.
+        for index, name in enumerate([*BLOCKS, "cloturelongue"]):
+            live = corpora[name]
+            prefix = f"blocs/{name}"
+            visit(name, f"{prefix}/select")
+            step("capture", f"{prefix}/cold-first")
+            step("rest", f"{prefix}/rest-cold", ms=1500)
+            step("capture", f"{prefix}/cold")
+            for fraction in (0.7, 0.4):
+                place(f"{prefix}/place-{int(fraction * 100)}", fraction)
+                step("rest", f"{prefix}/rest-{int(fraction * 100)}", ms=1200)
+                step("capture", f"{prefix}/read-{int(fraction * 100)}")
+            visit("texte", f"{prefix}/away")
+            visit("outils", f"{prefix}/away-again")
+            visit(name, f"{prefix}/back")
+            step("rest", f"{prefix}/rest-back", ms=1200)
+            step("capture", f"{prefix}/come-back")
+            if name not in BLOCKS:
+                continue
+            for shape, repeats in (("court", 1), ("long", 4)):
+                writer = Conversation(name, seed=2000 + index * 10 + repeats)
+                text = block_answer(writer, BLOCKS[name], repeats)
+                writer.assistant(text)
+                writer.result()
+                seq = live["rows"] + 700000 + repeats * 1000
+                turn = f"blocs-{shape}/{name}"
+                step("jump", f"{turn}/to-end")
+                step("stream", f"{turn}/start", session=live["session"], startSeq=seq, intervalMs=20, chunk=48, text=text)
+                step("rest", f"{turn}/follow", ms=1500)
+                step("capture", f"{turn}/streaming")
+                step("streamEnd", f"{turn}/finish", session=live["session"], startSeq=seq + 1, text=text,
+                     payload=json.dumps(writer.rows[-2][1], **COMPACT),
+                     resultPayload=json.dumps(writer.rows[-1][1], **COMPACT))
+                step("rest", f"{turn}/rest-saved", ms=1500)
+                step("capture", f"{turn}/saved")
+                visit("texte", f"{turn}/away")
+                visit("outils", f"{turn}/away-again")
+                visit(name, f"{turn}/back")
+                step("rest", f"{turn}/rest-back", ms=1200)
+                step("capture", f"{turn}/come-back")
     if "suivi" in scenarios:
         # Rows landing faster than a travel settles, so the follower is always mid travel: a reader
         # who scrolls up then must keep their page, and the jump pill must start the following again.
@@ -1029,6 +1145,11 @@ def judge(record, places, follow=False):
         judge_pane(entry, result, place)
     elif kind == "capture":
         judge_capture(entry, scenario, phase, result, place, places, follow)
+    elif kind == "click":
+        judge_click(entry, result, place)
+    elif kind == "streamEnd":
+        if result.get("deltas", 0) <= 0 or result.get("tailCharacters", 0) > 0:
+            failures.append(f"mesure invalide : {result.get('deltas', 0)} deltas, traîne de {result.get('tailCharacters')}")
     elif kind == "streamStop":
         entry["stream"] = result
         if result.get("tailCharacters", 0) <= 0:
@@ -1095,6 +1216,25 @@ def end_failures(place):
 KEY_MOVED_PT = 1
 
 
+# How far a clicked line may stand from where it was clicked: a layout's rounding.
+CLICK_SLACK = 2
+
+
+def judge_click(entry, result, place):
+    """The clicked line stays under the pointer. Not where the document got too short to keep it
+    there, which is a fold shut at the end: the view then stands at its end."""
+    if result.get("row", -1) < 0:
+        entry["failures"].append("mesure invalide : aucun pli n'a répondu au clic")
+        return
+    start = result["topBefore"]
+    worst = max((abs(top - start) for _, top in result["tops"]), default=0.0)
+    entry["click"] = {"worst": worst, "final": abs(result["topAfter"] - start), "rowsAdded": result["rowsAdded"],
+                      "grew": result["documentGrew"], "attempts": result["attempts"]}
+    clamped = result["documentGrew"] < 0 and place.get("fromEnd", 99) <= END_SLACK
+    if worst > CLICK_SLACK and not clamped:
+        entry["failures"].append(f"la ligne cliquée bouge de {worst:.0f} pt")
+
+
 def judge_key(entry, step, result, place):
     """A page up has to move the view and leave it there. Put straight back, it is a key the
     transcript did not know was the reader's."""
@@ -1128,6 +1268,16 @@ def judge_rest(entry, scenario, phase, result, frames, place, follow=False):
             entry["hold"] = end_hold(frames)
             if entry["hold"]["longestMs"] > LET_GO_MS:
                 entry["failures"].append(f"décroche pendant le stream ({entry['hold']['longestMs']:.0f} ms)")
+        return
+    # The answer is still being written, or fading from its live drawing to its saved one.
+    if scenario in ("blocs-court", "blocs-long") and phase in ("follow", "rest-saved"):
+        writing = follow and phase == "follow"
+        entry["failures"].extend(follow_failures(entry, frames, place) if writing else end_failures(place))
+        return
+    # Rows land under the clicked line while the agent writes: the line stays if the view does.
+    if scenario == "clic-direct":
+        if abs(entry["rest"]["originDrift"] or 0) > CLICK_SLACK:
+            entry["failures"].append(f"bouge de {entry['rest']['originDrift']:.0f} pt sous la ligne cliquée")
         return
     # A fold rewraps every row, so what is judged is the end, not the pixels.
     if scenario == "repli":
@@ -1268,6 +1418,9 @@ def same_place(left, right):
 def judge_capture(entry, scenario, phase, result, place, places, follow=False):
     entry["blank"] = result.get("blank")
     entry["ocr"] = result.get("ocr") or {}
+    entry["rows"] = result.get("rows") or []
+    if scenario.startswith("blocs"):
+        entry["failures"].extend(gap_failures(entry))
     if phase in ("top", "end"):
         for token, seen in entry["ocr"].items():
             if not seen:
@@ -1291,6 +1444,26 @@ def judge_capture(entry, scenario, phase, result, place, places, follow=False):
             entry["failures"].append(f"retour ailleurs : {seen}")
         if scenario == "bascule-fin" and left.get("fromEnd", 99) <= 4 and place.get("fromEnd", 0) > 4:
             entry["failures"].append(f"retour pas en bas ({place['fromEnd']:.0f} pt du bas)")
+
+
+# The most a block leaves empty on purpose: a paragraph's air, a turn's gap and a fence's margins
+# stay under it.
+GAP_LIMIT = 48
+
+
+def widest_gap(entry):
+    """The longest stretch with nothing drawn in a row on screen, and its row. The last row is the
+    room kept for the composer, empty on purpose."""
+    last = (entry["place"].get("table") or {}).get("rows", 0) - 1
+    rows = [row for row in entry.get("rows", []) if row["row"] != last]
+    return max(rows, key=lambda row: row["stretch"], default=None)
+
+
+def gap_failures(entry):
+    widest = widest_gap(entry)
+    if not widest or widest["stretch"] <= GAP_LIMIT:
+        return []
+    return [f"vide de {widest['stretch']:.0f} pt dans une rangée de {widest['height']:.0f} pt"]
 
 
 def reopening_failures(before, after, limit=END_SLACK):
@@ -1355,6 +1528,8 @@ def report(directory):
     stream_table(runs, builds, lines)
     hold_table(runs, builds, lines)
     fold_table(runs, builds, lines)
+    click_table(runs, builds, lines)
+    gap_table(runs, builds, lines)
     calls_table(runs, builds, lines)
     place_table(runs, builds, lines)
     document_table(runs, builds, lines)
@@ -1603,6 +1778,46 @@ def fold_table(runs, builds, lines):
 
 CALLS = ("transcript.reconcile", "transcript.putEnd", "transcript.keepPlace", "transcript.measureExactly",
          "transcript.rewidth", "row.measure")
+
+
+def gap_table(runs, builds, lines):
+    """The emptiest row of each `blocs` capture, which is the gap under a block a reader reports."""
+    lines += ["## Vide dans les rangées (scénario `blocs`)", "",
+              "la plus longue bande sans rien de dessiné dans une rangée à l'écran, pt, pire des runs "
+              "(hauteur de la rangée)", "",
+              "| scénario | corpus | moment | " + " | ".join(builds) + " |", "|---|---|---|" + "---|" * len(builds)]
+    keys = list(dict.fromkeys((entry["scenario"], entry["corpus"], entry["phase"]) for run in runs
+                              for entry in run["steps"] if entry["scenario"].startswith("blocs") and entry.get("rows")))
+    if not keys:
+        lines[-4:] = ["Aucune capture de blocs dans ces runs."]
+    for key in keys:
+        cells = []
+        for build in builds:
+            gaps = [widest_gap(entry) for run in by_build(runs, build) for entry in run["steps"]
+                    if (entry["scenario"], entry["corpus"], entry["phase"]) == key and entry.get("rows")]
+            worst = max((gap for gap in gaps if gap), key=lambda gap: gap["stretch"], default=None)
+            cells.append(f"{worst['stretch']:.0f} ({worst['height']:.0f})" if worst else "n/a")
+        lines.append("| " + " | ".join(key) + " | " + " | ".join(cells) + " |")
+    lines.append("")
+
+
+def click_table(runs, builds, lines):
+    lines += ["## Clics sur un pli", "",
+              "écart de la ligne cliquée à sa place, pire moment puis à l'arrivée, pt, pire des runs (rangées ajoutées)",
+              "", "| scénario | étape | " + " | ".join(builds) + " |", "|---|---|" + "---|" * len(builds)]
+    keys = list(dict.fromkeys((entry["scenario"], entry["phase"]) for run in runs for entry in run["steps"]
+                              if entry.get("click")))
+    if not keys:
+        lines[-4:] = ["Aucun clic dans ces runs."]
+    for key in keys:
+        cells = []
+        for build in builds:
+            clicks = [entry["click"] for run in by_build(runs, build) for entry in run["steps"]
+                      if entry.get("click") and (entry["scenario"], entry["phase"]) == key]
+            worst = max(clicks, key=lambda click: click["worst"], default=None)
+            cells.append(f"{worst['worst']:.1f}, {worst['final']:.1f} ({worst['rowsAdded']:+d})" if worst else "n/a")
+        lines.append("| " + " | ".join(key) + " | " + " | ".join(cells) + " |")
+    lines.append("")
 
 
 def calls_table(runs, builds, lines):
