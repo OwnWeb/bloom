@@ -441,8 +441,8 @@ final class TranscriptModel {
     private var runner: (any SessionRunner)?
     /// The login this chat's turns run on, for routing what they report about allowances. `nil`
     /// until known: set when a runner is made, or looked up when a report or a resume needs it.
-    /// Observed, so the account switch menu learns it.
-    private var quotaOwner: QuotaOwner?
+    /// Observed, so the account switch menu and the footer's advice learn it.
+    private(set) var quotaOwner: QuotaOwner?
     @ObservationIgnored private var idleEvictionTask: Task<Void, Never>?
 
     func codexSubagentTranscript(for id: SubagentID) async -> SubagentTranscript? {
@@ -1020,7 +1020,7 @@ final class TranscriptModel {
         await app.recordQuotas(AgentQuotaAdapters.quotas(fromRateLimitEvent: raw), owner: owner)
     }
 
-    private func resolvedQuotaOwner() async -> QuotaOwner? {
+    func resolvedQuotaOwner() async -> QuotaOwner? {
         if let quotaOwner { return quotaOwner }
         guard let store else { return nil }
         // Not `try?`: it would flatten the `nil` that means the system login into a failure.
@@ -1254,6 +1254,10 @@ final class TranscriptModel {
     /// has to be told. A `@State` inside `PendingTurnRowView` would be torn down with the row and
     /// take the dialog with it silently, which is the one outcome the race must not have.
     var discarding: Delivery?
+
+    /// The sign-in sheet for this chat's account, while it is up. Here for `discarding`'s reason:
+    /// the footer that asks for it is a table cell, rebuilt whenever its content changes.
+    var signInRequest: AgentSignInSheet.Request?
 
     /// Asks before deleting, rather than deleting.
     ///
