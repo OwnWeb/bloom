@@ -847,6 +847,7 @@ def plan(manifest_path, output, size, scenarios):
                 writer.result()
                 seq = live["rows"] + 700000 + repeats * 1000
                 turn = f"blocs-{shape}/{name}"
+                visit(name, f"{turn}/select")
                 step("jump", f"{turn}/to-end")
                 step("stream", f"{turn}/start", session=live["session"], startSeq=seq, intervalMs=20, chunk=48, text=text)
                 step("rest", f"{turn}/follow", ms=1500)
