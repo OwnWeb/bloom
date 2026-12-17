@@ -126,7 +126,7 @@ struct ProseRowView: View {
                 .task(id: markdownReady) {
                     guard markdownReady, !markdownSettled else { return }
                     // Draw the same text as the live tail for the first frames of the saved row.
-                    // The complete block layout is already in the stack when it fades in.
+                    // The complete block layout is already under the live drawing when it fades in.
                     try? await Task.sleep(for: .milliseconds(35))
                     guard !Task.isCancelled else { return }
                     if reduceMotion {
