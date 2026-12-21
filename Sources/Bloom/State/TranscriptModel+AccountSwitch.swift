@@ -51,8 +51,14 @@ extension TranscriptModel {
             return false
         }
         do {
-            try await copyThread(threadID, to: candidate.profile, in: store)
-            try await store.bindAccount(candidate.profile?.id, to: session)
+            let changes = try await copyThread(threadID, to: candidate.profile, in: store)
+            do {
+                try await store.bindAccount(candidate.profile?.id, to: session)
+            } catch {
+                // The chat stays on its old login, so the other one gets back the home it had.
+                await undo(changes)
+                throw error
+            }
         } catch {
             refuseSwitch(to: candidate, because: error.readableMessage, resuming: paused)
             return false
@@ -63,16 +69,23 @@ extension TranscriptModel {
     }
 
     /// From the login the chat is bound to, as the store says, into `profile`'s home.
-    private func copyThread(_ threadID: String, to profile: AgentAccountProfile?, in store: Store) async throws {
+    private func copyThread(
+        _ threadID: String, to profile: AgentAccountProfile?, in store: Store
+    ) async throws -> ClaudeThreadCopy.Changes {
         let environment = Shell.environment()
         let current = try await store.accountForPreview(session: session)
         let source = ClaudeThreadCopy.home(accountHome: current.map(store.agentAccountHome), environment: environment)
         let target = ClaudeThreadCopy.home(accountHome: profile.map(store.agentAccountHome), environment: environment)
-        let outcome = try await Task.detached(priority: .userInitiated) {
+        return try await Task.detached(priority: .userInitiated) {
             try ClaudeThreadCopy.copy(sessionID: threadID, from: source, to: target)
         }.value
-        if case .copiedKeepingBackup(let backup) = outcome {
-            Log.accounts.notice("kept the account's own copy of the thread at \(backup, privacy: .public)")
+    }
+
+    private func undo(_ changes: ClaudeThreadCopy.Changes) async {
+        do {
+            try await Task.detached(priority: .userInitiated) { try changes.undo() }.value
+        } catch {
+            Log.accounts.error("could not take the copied thread back out: \(error.readableMessage, privacy: .public)")
         }
     }
 
