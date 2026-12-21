@@ -67,7 +67,8 @@ enum Log {
     static let runScripts = Logger(subsystem: subsystem, category: "runScripts")
 
     /// The login a chat runs under: a binding that could not be read, so its allowance reports
-    /// were dropped, and a thread copy that kept an account's own diverged version aside.
+    /// were dropped, and a thread copied to another login that could not be taken back out when
+    /// the switch failed.
     static let accounts = Logger(subsystem: subsystem, category: "accounts")
 
     /// Where a conversation opened and why, and the row heights the table refused. Both put a
