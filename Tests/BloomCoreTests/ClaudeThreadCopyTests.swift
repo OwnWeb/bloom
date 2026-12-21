@@ -191,7 +191,8 @@ struct ClaudeThreadCopyTests {
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: lockedFolder) }
         let before = try contents(of: target)
 
-        #expect(throws: (any Error).self) {
+        // The file system's refusal, not ours: a `Failure` would come before the first write.
+        #expect(throws: CocoaError.self) {
             try ClaudeThreadCopy.copy(sessionID: thread, from: source, to: target)
         }
         #expect(try contents(of: target) == before)
@@ -214,6 +215,24 @@ struct ClaudeThreadCopyTests {
 
         #expect(try contents(of: target) == before)
         #expect(try contents(of: empty).isEmpty)
+    }
+
+    /// What the switch asks before it stops the old process: the same refusal, and no write.
+    @Test func checksWithoutWriting() throws {
+        let source = try home("source", transcript: "{\"turn\":1}\n{\"turn\":\"here\"}\n")
+        let diverged = try home("diverged", transcript: "{\"turn\":1}\n{\"turn\":\"there\"}\n")
+        let before = try contents(of: diverged)
+        let empty = TestScratch.unique("empty")
+
+        #expect(throws: ClaudeThreadCopy.Failure.conflict(
+            file: "\(diverged)/projects/\(project)/\(thread).jsonl"
+        )) {
+            try ClaudeThreadCopy.check(sessionID: thread, from: source, to: diverged)
+        }
+        try ClaudeThreadCopy.check(sessionID: thread, from: source, to: empty)
+
+        #expect(try contents(of: diverged) == before)
+        #expect(!FileManager.default.fileExists(atPath: empty))
     }
 
     @Test func doesNothingWhenBothAccountsAreOneDirectory() throws {

@@ -43,12 +43,34 @@ public enum ClaudeThreadCopy {
 
     /// Empty when both homes resolve to one directory, or the target already had all of it.
     public static func copy(sessionID: String, from source: String, to target: String) throws -> Changes {
+        let steps = try plan(sessionID: sessionID, from: source, to: target)
+        var changes = Changes()
+        do {
+            for step in steps {
+                try write(step, recordingIn: &changes)
+            }
+        } catch {
+            try? changes.undo()
+            throw error
+        }
+        return changes
+    }
+
+    /// Throws what `copy` would refuse with, writing nothing. For asking before the old process is
+    /// stopped: a file the target holds that the source does not continue will not start to as
+    /// the source grows, so a refusal found here would still be one after the stop.
+    public static func check(sessionID: String, from source: String, to target: String) throws {
+        _ = try plan(sessionID: sessionID, from: source, to: target)
+    }
+
+    /// Every file is judged before the first write, so a refusal leaves the target untouched.
+    private static func plan(sessionID: String, from source: String, to target: String) throws -> [Step] {
         let sourceHome = URL(fileURLWithPath: source)
         let targetHome = URL(fileURLWithPath: target)
         // A profile's home is often a link to a directory another login also uses. Paths, not URLs:
         // a URL to a real directory ends in a slash and one to a link does not, so they never match.
         guard sourceHome.resolvingSymlinksInPath().path != targetHome.resolvingSymlinksInPath().path else {
-            return Changes()
+            return []
         }
         guard let transcript = try transcript(sessionID: sessionID, in: sourceHome) else {
             throw Failure.noTranscript(sessionID: sessionID, home: source)
@@ -63,19 +85,7 @@ public enum ClaudeThreadCopy {
                 in: sourceHome.appendingPathComponent("file-history").appendingPathComponent(sessionID),
                 copiedTo: targetHome.appendingPathComponent("file-history").appendingPathComponent(sessionID)
             )
-        // Every file is judged before the first write, so a refusal leaves the target untouched.
-        let steps = try files.compactMap { try step(for: $0) }
-
-        var changes = Changes()
-        do {
-            for step in steps {
-                try write(step, recordingIn: &changes)
-            }
-        } catch {
-            try? changes.undo()
-            throw error
-        }
-        return changes
+        return try files.compactMap { try step(for: $0) }
     }
 
     /// `--resume` finds a session by id whatever the working directory, so every project folder
