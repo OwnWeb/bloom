@@ -1,4 +1,5 @@
 import BloomCore
+import CoreGraphics
 
 /// A flattened render list. Building it once per state change, rather than deriving it inside
 /// `body`, keeps a fifty thousand line diff from walking its own hunks on every layout pass.
@@ -66,6 +67,14 @@ enum DiffRow: Identifiable {
         case let .commentBand(placement): "band-\(placement.id)"
         case .commentEditor: "editor"
         case .lineEditor: "line-editor"
+        }
+    }
+
+    /// Headings and expanders are one code row tall whatever they say.
+    @MainActor var fixedHeight: CGFloat? {
+        switch self {
+        case .header, .runExpander, .gapExpander: CodeMetrics.rowHeight
+        default: nil
         }
     }
 

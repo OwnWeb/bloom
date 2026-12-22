@@ -76,6 +76,17 @@ enum ReviewRunProbe {
             exit(failures.isEmpty ? 0 : 1)
         }
 
+        if CommandLine.arguments.contains("--selected-file-only"),
+           let directory = ProbeHarness.value(for: "--review-run-probe") {
+            progress("Checking that one selected file scrolls end to end")
+            await SelectedFileScrollProbe.run(directory: directory, check: check)
+            let result: JSONValue = .object([
+                "checks": .integer(checks), "passed": .bool(failures.isEmpty), "failures": .strings(failures),
+            ])
+            if let data = try? JSONEncoder().encode(result) { FileHandle.standardOutput.write(data) }
+            exit(failures.isEmpty ? 0 : 1)
+        }
+
         if let directory = ProbeHarness.value(for: "--review-run-probe") {
             progress("Checking file navigation alignment")
             await ReviewNavigationProbe.run(directory: directory, check: check)

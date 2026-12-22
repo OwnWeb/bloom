@@ -20,8 +20,11 @@ final class SourceEditorState {
     var scrollOrigin = NSPoint.zero
     var languageOverride: Language?
     var wraps = false
-    var diffRow: String?
-    var diffLine = 1
+    /// Where the diff is scrolled to. Not observed: scrolling writes it, and a view that read it
+    /// would evaluate every row of the diff again each time the reader passed one.
+    @ObservationIgnored private(set) var diffRow: String?
+    @ObservationIgnored var diffLine = 1
+    private(set) var diffRowRevision = 0
     var diffRequest: CodeLocation?
     var diffRevision = 0
     var line = 1
@@ -35,6 +38,14 @@ final class SourceEditorState {
     /// default, since a report or a plan an agent wrote is written to be read. See `FileTabMode`.
     var prefersPreview = true
     @ObservationIgnored weak var textView: CodeTextView?
+
+    func recordDiffRow(_ row: String?) { diffRow = row }
+
+    /// Moves the diff to a row, where `recordDiffRow` only remembers the one it is on.
+    func showDiffRow(_ row: String?) {
+        diffRow = row
+        diffRowRevision &+= 1
+    }
 
     func go(to location: CodeLocation) {
         request = location

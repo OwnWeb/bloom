@@ -5,6 +5,8 @@
 # Pass --changes-review-only to check history and staging in invisible windows, without input events.
 # Pass --review-fold-only to check that ticking a file folds it and that the row controls line up.
 # Pass --tab-store-only to check what a workspace's tabs are written as and what comes back.
+# Pass --selected-file-only to scroll one selected file end to end; a hang there fails by timeout.
+# With it, BLOOM_PROBE_DIFF=before:after scrolls a real pair of files instead of the fixture.
 # Pass --terminal-scroller-only to check both terminals' scroll bars follow the system's setting.
 # It crashes rather than fails on the code these regressions were written for.
 # Set BLOOM_PROBE_VERBOSE=1 to print the probe's own log on a passing run as well as a failing
@@ -75,6 +77,25 @@ for index in range(8):
         f'let file{index}Line{line} = "' + ('wrapped text ' * (index + 4)) + '"\n'
         for line in range(30 + index * 7)
     ))
+selected = pathlib.Path(root, 'selected')
+selected.mkdir()
+real_pair = os.environ.get('BLOOM_PROBE_DIFF')
+if real_pair:
+    before, after = (pathlib.Path(name) for name in real_pair.split(':'))
+    name, before_text, after_text = after.name, before.read_text(), after.read_text()
+else:
+    # Long runs of changed lines, each taller than the pane, with folded context between them.
+    name = 'Selected.swift'
+    context = [f'let context{line} = {line}' for line in range(120)]
+    before_text = '\n'.join(context) + '\n'
+    changed = context[:30] + [f'    let added{line} = "value {line}"' for line in range(70)] + context[52:90]
+    after_text = '\n'.join(changed + ['let tail = true'] + context[96:]) + '\n'
+(selected / name).write_text(before_text)
+for command in (['init', '-b', 'main'], ['add', '.'],
+                ['-c', 'commit.gpgsign=false', '-c', 'user.name=Review Probe',
+                 '-c', 'user.email=probe@example.test', 'commit', '-m', 'Fixture']):
+    subprocess.run(['git', '-C', str(selected), *command], check=True, capture_output=True)
+(selected / name).write_text(after_text)
 # **Not `check=True`, and the reason is a probe that answers too quickly.** `open -W` waits for
 # the application by asking the kernel to watch a process that has to still be there when it
 # asks, and a probe with no window to draw can be finished before that: on the CI runner

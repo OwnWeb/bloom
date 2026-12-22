@@ -9,8 +9,8 @@ import BloomCore
 /// header bar bolted onto each of them would be three bars to keep in step.
 /// Measurements shared by the diff layouts and controls.
 private enum DiffMeasure {
-    /// Above this many changed lines the diff is gated behind a tap. Rendering is lazy and would
-    /// survive it, but the preparation pass and the user's attention would both rather not.
+    /// Above this many changed lines the diff is gated behind a tap. Only the rows near the
+    /// viewport are drawn, but every row is laid out, and preparing them all is not free either.
     static let largeDiff = 5_000
     /// How much context a single tap on a between-hunks expander reveals.
     static let gapStep = 24
@@ -50,6 +50,9 @@ struct DiffView: View {
     @State private var rows: [DiffRow] = []
     @State private var pendingDiffNavigation = false
     @State private var rowRevision = 0
+    /// Holds off tracking until the remembered row is back on screen. A stack that has just been laid
+    /// out reports its first row, which would replace the one about to be restored.
+    @State private var isRestoringDiffRow = true
     @State private var wrappedPresentation: WrappedPresentation?
 
     private struct WrapRequest: Equatable {
@@ -280,7 +283,7 @@ struct DiffView: View {
             }
             if mode == .diff {
                 state.request = nil
-                state.diffRow = rows.first { $0.sourceLines.contains { $0.newNumber == state.line } }?.id ?? state.diffRow
+                state.showDiffRow(rows.first { $0.sourceLines.contains { $0.newNumber == state.line } }?.id ?? state.diffRow)
             }
         }
         .onChange(of: SourceEditorState.file(fileKey).revision) { _, _ in
@@ -952,10 +955,12 @@ struct DiffView: View {
                 let selectedIndex = selectedFind?.index
                 ScrollViewReader { reader in
                     ScrollView(.vertical) {
-                        LazyVStack(alignment: .leading, spacing: 0) {
+                        // Not lazy. A run of changed lines is one row and often taller than the pane, so a
+                        // lazy stack guessed heights wrong by thousands of points, and every sample of a
+                        // window hung while scrolling was in that stack.
+                        VStack(alignment: .leading, spacing: 0) {
                             ForEach(rows) { row in
-                                rowView(row, document: document, width: width,
-                                        wrappedHeights: wrappedHeights(for: row, width: width))
+                                standaloneRow(row, document: document, width: width)
                                     .background(row.sourceLines.contains { $0.index == selectedIndex }
                                         ? Color.accentColor.opacity(0.16) : .clear)
                                     .contextMenu {
@@ -971,15 +976,15 @@ struct DiffView: View {
                         .scrollTargetLayout()
                         .id(document.file)
                         .frame(width: width, alignment: .leading)
+                        .coordinateSpace(.named(ReviewDocument.space))
                     }
+                    .publishesReviewVisibleRect()
                     .scrollPosition(id: Binding(get: { SourceEditorState.file(fileKey).diffRow }, set: { id in
                         let state = SourceEditorState.file(fileKey)
-                        // SwiftUI may report the same position again during layout. Rewriting
-                        // observable state then schedules another pass over the whole diff.
-                        guard state.diffRow != id else { return }
-                        state.diffRow = id
+                        guard !isRestoringDiffRow, state.diffRow != id else { return }
+                        state.recordDiffRow(id)
                         if let line = rows.first(where: { $0.id == id })?.sourceLines.compactMap(\.newNumber).first {
-                            if state.diffLine != line { state.diffLine = line }
+                            state.diffLine = line
                         }
                     }), anchor: .topLeading)
                     // Every anchor here is leading, never `.top` or `.center`. Both of those are
@@ -989,6 +994,15 @@ struct DiffView: View {
                     // blank padding with no code at all.
                     .defaultScrollAnchor(.topLeading)
                     .scrollBounceBehavior(.basedOnSize)
+                    .task(id: SourceEditorState.file(fileKey).diffRowRevision) {
+                        // Scrolling before the first layout pass does nothing.
+                        await Task.yield()
+                        guard !Task.isCancelled else { return }
+                        let state = SourceEditorState.file(fileKey)
+                        if state.diffRequest == nil, let row = state.diffRow { reader.scrollTo(row, anchor: .topLeading) }
+                        isRestoringDiffRow = false
+                    }
+                    .onDisappear { isRestoringDiffRow = true }
                     .onChange(of: SourceEditorState.file(fileKey).diffRevision, initial: true) { _, _ in
                         if let row = rows.first(where: isDiffDestination) { reader.scrollTo(row.id, anchor: DiffMeasure.leadingCentre) }
                     }
@@ -1005,6 +1019,21 @@ struct DiffView: View {
                     }
                 }
             }
+        }
+    }
+
+    /// A row whose height is known reserves it and is drawn near the viewport only, as code is in the
+    /// all files review. Headings and expanders are included because the ones offscreen shared a
+    /// layer as tall as the document, and redrawing it was half the cost of scrolling a long diff.
+    @ViewBuilder
+    private func standaloneRow(_ row: DiffRow, document: DiffDocument, width: CGFloat) -> some View {
+        let heights = wrappedHeights(for: row, width: width)
+        if let height = heights?.reduce(0, +) ?? row.fixedHeight {
+            ReviewDiffBlock(height: height) {
+                rowView(row, document: document, width: width, wrappedHeights: heights)
+            }
+        } else {
+            rowView(row, document: document, width: width)
         }
     }
 
